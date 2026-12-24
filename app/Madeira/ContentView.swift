@@ -217,6 +217,11 @@ final class MetalBackedView: UIView {
         return library.current != nil ? library.displayMode : .fit
     }
 
+    private func effectiveDisplayZoom() -> CGFloat {
+        let library = LibraryModel.shared
+        return library.current != nil ? CGFloat(library.displayZoom) : 1.0
+    }
+
     /// The presented drawable's size, or `.zero` until this session has
     /// presented into it (before that it is the 800x600 seed or the last
     /// session's size, and Aspect would letterbox against the wrong shape).
@@ -236,7 +241,8 @@ final class MetalBackedView: UIView {
     /// never skew input.
     private func gameRect() -> CGRect {
         let r = GameSurfaceLayout.rect(guest: guestSize(), aspect: drawableAspect(),
-                                       bounds: bounds, mode: effectiveDisplayMode())
+                                       bounds: bounds, mode: effectiveDisplayMode(),
+                                       zoom: effectiveDisplayZoom())
         return CGRect(x: r.minX, y: r.minY, width: max(r.width, 1), height: max(r.height, 1))
     }
 
@@ -253,9 +259,9 @@ final class MetalBackedView: UIView {
         // The desktop compositor lays the guest display out in the same rect,
         // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
-        let guest = guestSize(), mode = effectiveDisplayMode()
-        let line = String(format: "mode=%@ guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
-                          mode.rawValue, guest.width, guest.height, bounds.width, bounds.height,
+        let guest = guestSize(), mode = effectiveDisplayMode(), zoom = effectiveDisplayZoom()
+        let line = String(format: "mode=%@ zoom=%.2f guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
+                          mode.rawValue, zoom, guest.width, guest.height, bounds.width, bounds.height,
                           r.minX, r.minY, r.width, r.height)
         if line != Self.lastApplied {
             Self.lastApplied = line

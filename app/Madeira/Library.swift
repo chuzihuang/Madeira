@@ -195,6 +195,8 @@ struct LibraryEntry: Codable, Identifiable {
     var resolution = ResolutionChoices.defaultValue
     /// How the monitor is scaled to the screen (DisplayMode raw value; nil = Fit).
     var display: String?
+    /// Per-game Fit-based zoom factor (1.00 = Fit, 1.33 = Fill; nil = 1.00).
+    var displayZoom: Double?
     /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
     var fpsMode = 1
     /// FEX's X87ReducedPrecision for this game: true exports 1 (reduced, fast).
@@ -370,6 +372,10 @@ struct LibraryEntry: Codable, Identifiable {
     }
 
     var displayMode: DisplayMode { display.flatMap(DisplayMode.init(rawValue:)) ?? .fit }
+    static let displayZoomRange: ClosedRange<Double> = 1.0...1.33
+    var effectiveDisplayZoom: Double {
+        min(max(displayZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+    }
 
     var launchArguments: String {
         if desktop == true { return "/desktop=shell,\(resolution) C:\\windows\\system32\\services.exe" }
@@ -1023,6 +1029,10 @@ final class LibraryModel: ObservableObject {
     /// The session's Aspect & scaling; MetalBackedView lays the game out with it.
     @Published var displayMode = DisplayMode.fit {
         didSet { if displayMode != oldValue { MetalBackedView.refreshDisplayMode(reason: "mode-toggle") } }
+    }
+    /// Fit-based zoom factor (1.00 = Fit, 1.33 = Fill).
+    @Published var displayZoom: Double = 1.0 {
+        didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
     }
     @Published var error: String? { didSet { if error != nil { preparing = nil } } }
     @Published var sessionMessage = ""
@@ -1715,6 +1725,7 @@ final class LibraryModel: ObservableObject {
         MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
         preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
         displayMode = entry.displayMode
+        displayZoom = entry.effectiveDisplayZoom
         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
@@ -1901,7 +1912,10 @@ final class LibraryModel: ObservableObject {
             entry.padAssist = padAssist
             // The in-game Aspect & scaling choice sticks to the game. MADEIRA_SESSION_TOOLS=0
             // hides that picker and leaves the stored choice alone.
-            if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") { entry.display = displayMode.rawValue }
+            if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") {
+                entry.display = displayMode.rawValue
+                entry.displayZoom = displayZoom > 1.005 ? (displayZoom * 100).rounded() / 100 : nil
+            }
             save(entry)
         }
     }
@@ -1923,6 +1937,7 @@ final class LibraryModel: ObservableObject {
         current = nil; activeEntry = nil; menu = false; sessionMessage = ""
         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
         displayMode = .fit
+        displayZoom = 1.0
         LogStore.shared.setDisplayActive(true)
         launching = false; launchLogs = false; LibraryKeyboard.hide()
         DockStartScreen.shared.finish()
@@ -4216,6 +4231,30 @@ struct LibraryDetail: View {
             Picker("Aspect & scaling", selection: Binding(get: { entry.displayMode.rawValue }, set: { entry.display = $0 })) {
                 ForEach(DisplayMode.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
             }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Zoom")
+                    Spacer()
+                    Text("\(Int((entry.effectiveDisplayZoom * 100).rounded()))%")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    if entry.effectiveDisplayZoom > 1.005 {
+                        Button("100%") { entry.displayZoom = nil }
+                            .font(.caption)
+                            .buttonStyle(.borderless)
+                    }
+                }
+                Slider(
+                    value: Binding(
+                        get: { entry.effectiveDisplayZoom },
+                        set: { entry.displayZoom = $0 <= 1.005 ? nil : ($0 * 100).rounded() / 100 }
+                    ),
+                    in: LibraryEntry.displayZoomRange,
+                    step: 0.01
+                )
+                Text("100% = Fit, 133% = Fill. Values above 100% always scale from Fit.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             // Every setting here is the Desktop's too: its programs present through
             // the same path, and its launch applies them like a game's
             // (applyEnvironment, gameConfigText). check-frontend holds the parity.
@@ -5991,6 +6030,21 @@ struct LibraryHUD: View {
                         Picker("Aspect & scaling", selection: $model.displayMode) {
                             ForEach(DisplayMode.allCases, id: \.self) { mode in Label(mode.label, systemImage: mode.symbol).tag(mode) }
                         }.pickerStyle(.menu).labelsHidden()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Zoom")
+                            Spacer()
+                            Text("\(Int((model.displayZoom * 100).rounded()))%")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                            if model.displayZoom > 1.005 {
+                                Button("100%") { model.displayZoom = 1.0 }
+                                    .font(.caption)
+                                    .buttonStyle(.borderless)
+                            }
+                        }
+                        Slider(value: $model.displayZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
                     }
                 }
                 Divider()

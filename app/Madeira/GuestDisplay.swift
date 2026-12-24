@@ -65,15 +65,17 @@ enum GameSurfaceLayout {
     ///   game whose back buffer is 4:3 on a 16:9 monitor is stretched by the
     ///   layer in every other mode; here it is scaled uniformly. Falls back to
     ///   the guest shape until a drawable size is known (`aspect == .zero`).
-    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode) -> CGRect {
+    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0) -> CGRect {
         guard guest.width > 0, guest.height > 0,
               bounds.width > 0, bounds.height > 0 else { return bounds }
-        if mode == .stretch { return bounds }
-        let useDrawable = mode == .aspect && aspect.width > 0 && aspect.height > 0
+        let z = max(zoom, 1.0)
+        let effectiveMode: DisplayMode = z > 1.0001 ? .fit : mode
+        if effectiveMode == .stretch { return bounds }
+        let useDrawable = effectiveMode == .aspect && aspect.width > 0 && aspect.height > 0
         let shape = useDrawable ? aspect : guest
         let sx = bounds.width / shape.width, sy = bounds.height / shape.height
-        let scale = mode == .fill ? max(sx, sy) : min(sx, sy)
-        let w = shape.width * scale, h = shape.height * scale
+        let scale = effectiveMode == .fill ? max(sx, sy) : min(sx, sy)
+        let w = shape.width * scale * z, h = shape.height * scale * z
         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
                       y: bounds.minY + (bounds.height - h) / 2,
                       width: w, height: h)
@@ -82,8 +84,8 @@ enum GameSurfaceLayout {
     /// A point in `bounds`'s coordinate space (a touch) in guest pixels for
     /// `mode`, clamped to the guest surface; a touch in Fill's cropped margin
     /// clamps to the nearest edge.
-    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode) -> CGPoint {
-        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode)
+    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0) -> CGPoint {
+        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode, zoom: zoom)
         guard r.width > 0, r.height > 0 else { return .zero }
         let x = (point.x - r.minX) * guest.width / r.width
         let y = (point.y - r.minY) * guest.height / r.height

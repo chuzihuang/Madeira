@@ -53,9 +53,11 @@ final class MetalBackedView: UIView {
     var size = CGSize(width: 1280, height: 720)
     var aspect = CGSize.zero
     var mode = DisplayMode.fit
+    var zoom: CGFloat = 1.0
     func guestSize() -> CGSize { size }
     func drawableAspect() -> CGSize { aspect }
     func effectiveDisplayMode() -> DisplayMode { mode }
+    func effectiveDisplayZoom() -> CGFloat { zoom }
     POINTER_RECT
     GAME_RECT
     func convert(_ point: CGPoint, to: Any?) -> CGPoint {
@@ -172,6 +174,17 @@ for size in [CGSize(width: 1280, height: 720), CGSize(width: 1600, height: 1200)
         }
     }
 }
+// Zoom > 1.0 always scales from Fit (never stacked on Fill/Stretch) and pointer mapping follows.
+view.size = CGSize(width: 1280, height: 720)
+view.mode = .fill
+view.zoom = 1.33
+let fitFrame = GameSurfaceLayout.rect(guest: view.size, aspect: view.aspect, bounds: view.bounds, mode: .fit)
+let zoomFrame = GameSurfaceLayout.rect(guest: view.size, aspect: view.aspect, bounds: view.bounds, mode: view.mode, zoom: view.zoom)
+assert(abs(zoomFrame.width - fitFrame.width * 1.33) < 1e-6 && abs(zoomFrame.height - fitFrame.height * 1.33) < 1e-6)
+expect(point(CGPoint(x: zoomFrame.minX, y: zoomFrame.minY)), (0, 0), "zoomed top-left")
+expect(point(CGPoint(x: zoomFrame.maxX, y: zoomFrame.maxY)), (1279, 719), "zoomed bottom-right")
+expect(point(CGPoint(x: zoomFrame.midX, y: zoomFrame.midY)), (640, 360), "zoomed centre")
+view.zoom = 1.0
 // A mode change must affect the next point without restarting input.
 view.mode = .stretch
 view.size = CGSize(width: 1280, height: 720)
