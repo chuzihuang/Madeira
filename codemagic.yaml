@@ -7,6 +7,7 @@ workflows:
       xcode: 27.3
       vars:
         CM_CLONE_UNSHALLOW: "true"
+        CM_RECURSIVE_SUBMODULE_INIT: "false"
     scripts:
       - name: Install Rust
         script: |
@@ -14,7 +15,8 @@ workflows:
           echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> $CM_ENV
       - name: Build IPA
         script: |
-          git submodule update --init --recursive
+          git submodule update --init --recursive --force
+          ls madeira-dock
           tools/build-ipa.sh
     artifacts:
       - dist/Madeira.ipa
