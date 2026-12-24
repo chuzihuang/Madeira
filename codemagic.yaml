@@ -11,6 +11,9 @@ workflows:
     scripts:
       - name: Build IPA
         script: |
+          brew install python@3.13
+          export PATH="$(brew --prefix python@3.13)/libexec/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+          python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup --version
