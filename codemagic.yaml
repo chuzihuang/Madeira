@@ -9,12 +9,11 @@ workflows:
         CM_CLONE_UNSHALLOW: "true"
         CM_RECURSIVE_SUBMODULE_INIT: "false"
     scripts:
-      - name: Install Rust
-        script: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> $CM_ENV
       - name: Build IPA
         script: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup --version
           git submodule update --init --recursive --force
           ls madeira-dock
           tools/build-ipa.sh
