@@ -3,22 +3,32 @@ workflows:
     name: Madeira IPA
     instance_type: mac_mini_m2
     max_build_duration: 120
+    cache:
+      cache_paths:
+        - $HOME/Library/Caches/Homebrew
+        - toolchains
+        - build
     environment:
       xcode: 27.3
       vars:
         CM_CLONE_UNSHALLOW: "true"
         CM_RECURSIVE_SUBMODULE_INIT: "false"
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
     scripts:
       - name: Build IPA
         script: |
-          brew install python@3.13
+          set -e
+          brew install python@3.13 cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
           export PATH="$(brew --prefix python@3.13)/libexec/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
           python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"
+          python3 -m pip install --upgrade pip meson==1.9.1
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup --version
           git submodule update --init --recursive --force
-          ls madeira-dock
+          ls madeira-dock wine FEX dxmt
+          xcodebuild -version
           tools/build-ipa.sh
     artifacts:
       - dist/Madeira.ipa
