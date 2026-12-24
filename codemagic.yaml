@@ -6,6 +6,10 @@ workflows:
     environment:
       xcode: 27.3
     scripts:
+      - name: Install Rust
+        script: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> $CM_ENV
       - name: Build IPA
         script: |
           git submodule update --init --recursive
