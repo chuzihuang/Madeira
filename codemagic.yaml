@@ -1,0 +1,14 @@
+workflows:
+  madeira-ipa:
+    name: Madeira IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 27.3
+    scripts:
+      - name: Build IPA
+        script: |
+          git submodule update --init --recursive
+          tools/build-ipa.sh
+    artifacts:
+      - dist/Madeira.ipa
