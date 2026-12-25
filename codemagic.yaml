@@ -21,7 +21,7 @@ workflows:
           git config fetch.recurseSubmodules false
           git config submodule.recurse false
           git remote add upstream https://github.com/willfaust/Madeira.git || true
-          git fetch --tags upstream
+          git fetch --no-recurse-submodules --tags upstream
           git checkout -f v0.2.0
           git apply /tmp/zoom.patch
           git apply /tmp/esc.patch
@@ -35,9 +35,8 @@ workflows:
           rustup default stable
           rustup target add aarch64-apple-ios
           rustup --version
-          sed -i '' 's/submodule update --init --recursive/submodule update --init/' tools/build-ipa.sh
-          git submodule sync
-          git submodule update --init --force
+          git submodule sync --recursive
+          git submodule update --init --recursive --force
           if [ -d toolchains/llvm-project ] && [ ! -d toolchains/llvm-project/.git ]; then rm -rf toolchains/llvm-project; fi
           xcodebuild -downloadComponent MetalToolchain || true
           xcrun -sdk macosx metal --version || true
