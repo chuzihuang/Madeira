@@ -38,6 +38,3 @@ workflows:
           tools/build-ipa.sh
     artifacts:
       - dist/Madeira.ipa
-    publishing:
-      github_releases:
-        enabled: true
