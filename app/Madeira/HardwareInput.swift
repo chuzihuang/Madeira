@@ -210,7 +210,7 @@ enum HardwareKeyMap {
         case 0x32: return 0xDC                       // non-US # / ~ (ISO): same VK
         case 0x33: return 0xBA                       // VK_OEM_1       ;
         case 0x34: return 0xDE                       // VK_OEM_7       '
-        case 0x35: return 0xC0                       // VK_OEM_3       `
+        case 0x35: return 0x1B                       // VK_ESCAPE (Magic Keyboard top-left, no ESC key)
         case 0x36: return 0xBC                       // VK_OEM_COMMA   ,
         case 0x37: return 0xBE                       // VK_OEM_PERIOD  .
         case 0x38: return 0xBF                       // VK_OEM_2       /
