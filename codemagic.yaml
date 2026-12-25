@@ -40,8 +40,4 @@ workflows:
       - dist/Madeira.ipa
     publishing:
       github_releases:
-        repository: chuzihuang/Madeira
-        release_name: Madeira Zoom ESC
-        tag: zoom-esc
-        artifacts:
-          - dist/Madeira.ipa
+        enabled: true
