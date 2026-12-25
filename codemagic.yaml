@@ -18,6 +18,8 @@ workflows:
         script: |
           set -e
           cp patches/zoom.patch patches/esc.patch /tmp/
+          git config fetch.recurseSubmodules false
+          git config submodule.recurse false
           git remote add upstream https://github.com/willfaust/Madeira.git || true
           git fetch --tags upstream
           git checkout -f v0.2.0
