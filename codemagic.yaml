@@ -6,8 +6,6 @@ workflows:
     cache:
       cache_paths:
         - $HOME/Library/Caches/Homebrew
-        - toolchains
-        - build
     environment:
       xcode: 27.3
       vars:
@@ -19,6 +17,13 @@ workflows:
       - name: Build IPA
         script: |
           set -e
+          cp patches/zoom.patch patches/esc.patch /tmp/
+          git remote add upstream https://github.com/willfaust/Madeira.git || true
+          git fetch --tags upstream
+          git checkout -f v0.2.0
+          git apply /tmp/zoom.patch
+          git apply /tmp/esc.patch
+          git diff --stat
           brew install python@3.13 cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
           export PATH="$(brew --prefix python@3.13)/libexec/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
           python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"

@@ -1,0 +1,240 @@
+From f5edaf46b74ffe6a075d9b51c29eb1cb4b94a8bc Mon Sep 17 00:00:00 2001
+From: chuzihuang <372528198+chuzihuang@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 06:08:40 +0000
+Subject: [PATCH] Add Fit-based Zoom slider (100%-133%) to Aspect & scaling
+ with per-game save and pointer mapping
+
+---
+ app/Madeira/ContentView.swift        | 14 +++++--
+ app/Madeira/GuestDisplay.swift       | 16 ++++----
+ app/Madeira/Library.swift            | 56 +++++++++++++++++++++++++++-
+ tests/host/check-pointer-geometry.py | 13 +++++++
+ 4 files changed, 87 insertions(+), 12 deletions(-)
+
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 0c8531537d..1aa8be0346 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -217,6 +217,11 @@ final class MetalBackedView: UIView {
+         return library.current != nil ? library.displayMode : .fit
+     }
+ 
++    private func effectiveDisplayZoom() -> CGFloat {
++        let library = LibraryModel.shared
++        return library.current != nil ? CGFloat(library.displayZoom) : 1.0
++    }
++
+     /// The presented drawable's size, or `.zero` until this session has
+     /// presented into it (before that it is the 800x600 seed or the last
+     /// session's size, and Aspect would letterbox against the wrong shape).
+@@ -236,7 +241,8 @@ final class MetalBackedView: UIView {
+     /// never skew input.
+     private func gameRect() -> CGRect {
+         let r = GameSurfaceLayout.rect(guest: guestSize(), aspect: drawableAspect(),
+-                                       bounds: bounds, mode: effectiveDisplayMode())
++                                       bounds: bounds, mode: effectiveDisplayMode(),
++                                       zoom: effectiveDisplayZoom())
+         return CGRect(x: r.minX, y: r.minY, width: max(r.width, 1), height: max(r.height, 1))
+     }
+ 
+@@ -253,9 +259,9 @@ final class MetalBackedView: UIView {
+         // The desktop compositor lays the guest display out in the same rect,
+         // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
+         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
+-        let guest = guestSize(), mode = effectiveDisplayMode()
+-        let line = String(format: "mode=%@ guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
+-                          mode.rawValue, guest.width, guest.height, bounds.width, bounds.height,
++        let guest = guestSize(), mode = effectiveDisplayMode(), zoom = effectiveDisplayZoom()
++        let line = String(format: "mode=%@ zoom=%.2f guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
++                          mode.rawValue, zoom, guest.width, guest.height, bounds.width, bounds.height,
+                           r.minX, r.minY, r.width, r.height)
+         if line != Self.lastApplied {
+             Self.lastApplied = line
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index 277db9002d..0f98870349 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -65,15 +65,17 @@ enum GameSurfaceLayout {
+     ///   game whose back buffer is 4:3 on a 16:9 monitor is stretched by the
+     ///   layer in every other mode; here it is scaled uniformly. Falls back to
+     ///   the guest shape until a drawable size is known (`aspect == .zero`).
+-    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode) -> CGRect {
++    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0) -> CGRect {
+         guard guest.width > 0, guest.height > 0,
+               bounds.width > 0, bounds.height > 0 else { return bounds }
+-        if mode == .stretch { return bounds }
+-        let useDrawable = mode == .aspect && aspect.width > 0 && aspect.height > 0
++        let z = max(zoom, 1.0)
++        let effectiveMode: DisplayMode = z > 1.0001 ? .fit : mode
++        if effectiveMode == .stretch { return bounds }
++        let useDrawable = effectiveMode == .aspect && aspect.width > 0 && aspect.height > 0
+         let shape = useDrawable ? aspect : guest
+         let sx = bounds.width / shape.width, sy = bounds.height / shape.height
+-        let scale = mode == .fill ? max(sx, sy) : min(sx, sy)
+-        let w = shape.width * scale, h = shape.height * scale
++        let scale = effectiveMode == .fill ? max(sx, sy) : min(sx, sy)
++        let w = shape.width * scale * z, h = shape.height * scale * z
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+                       width: w, height: h)
+@@ -82,8 +84,8 @@ enum GameSurfaceLayout {
+     /// A point in `bounds`'s coordinate space (a touch) in guest pixels for
+     /// `mode`, clamped to the guest surface; a touch in Fill's cropped margin
+     /// clamps to the nearest edge.
+-    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode) -> CGPoint {
+-        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode)
++    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0) -> CGPoint {
++        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode, zoom: zoom)
+         guard r.width > 0, r.height > 0 else { return .zero }
+         let x = (point.x - r.minX) * guest.width / r.width
+         let y = (point.y - r.minY) * guest.height / r.height
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 651c0d2515..9310c229fe 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -195,6 +195,8 @@ struct LibraryEntry: Codable, Identifiable {
+     var resolution = ResolutionChoices.defaultValue
+     /// How the monitor is scaled to the screen (DisplayMode raw value; nil = Fit).
+     var display: String?
++    /// Per-game Fit-based zoom factor (1.00 = Fit, 1.33 = Fill; nil = 1.00).
++    var displayZoom: Double?
+     /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
+     var fpsMode = 1
+     /// FEX's X87ReducedPrecision for this game: true exports 1 (reduced, fast).
+@@ -370,6 +372,10 @@ struct LibraryEntry: Codable, Identifiable {
+     }
+ 
+     var displayMode: DisplayMode { display.flatMap(DisplayMode.init(rawValue:)) ?? .fit }
++    static let displayZoomRange: ClosedRange<Double> = 1.0...1.33
++    var effectiveDisplayZoom: Double {
++        min(max(displayZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
++    }
+ 
+     var launchArguments: String {
+         if desktop == true { return "/desktop=shell,\(resolution) C:\\windows\\system32\\services.exe" }
+@@ -1024,6 +1030,10 @@ final class LibraryModel: ObservableObject {
+     @Published var displayMode = DisplayMode.fit {
+         didSet { if displayMode != oldValue { MetalBackedView.refreshDisplayMode(reason: "mode-toggle") } }
+     }
++    /// Fit-based zoom factor (1.00 = Fit, 1.33 = Fill).
++    @Published var displayZoom: Double = 1.0 {
++        didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
++    }
+     @Published var error: String? { didSet { if error != nil { preparing = nil } } }
+     @Published var sessionMessage = ""
+     private var smallPoolNoted = false
+@@ -1715,6 +1725,7 @@ final class LibraryModel: ObservableObject {
+         MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
+         preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
+         displayMode = entry.displayMode
++        displayZoom = entry.effectiveDisplayZoom
+         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
+         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+@@ -1901,7 +1912,10 @@ final class LibraryModel: ObservableObject {
+             entry.padAssist = padAssist
+             // The in-game Aspect & scaling choice sticks to the game. MADEIRA_SESSION_TOOLS=0
+             // hides that picker and leaves the stored choice alone.
+-            if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") { entry.display = displayMode.rawValue }
++            if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") {
++                entry.display = displayMode.rawValue
++                entry.displayZoom = displayZoom > 1.005 ? (displayZoom * 100).rounded() / 100 : nil
++            }
+             save(entry)
+         }
+     }
+@@ -1923,6 +1937,7 @@ final class LibraryModel: ObservableObject {
+         current = nil; activeEntry = nil; menu = false; sessionMessage = ""
+         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
+         displayMode = .fit
++        displayZoom = 1.0
+         LogStore.shared.setDisplayActive(true)
+         launching = false; launchLogs = false; LibraryKeyboard.hide()
+         DockStartScreen.shared.finish()
+@@ -4216,6 +4231,30 @@ struct LibraryDetail: View {
+             Picker("Aspect & scaling", selection: Binding(get: { entry.displayMode.rawValue }, set: { entry.display = $0 })) {
+                 ForEach(DisplayMode.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
+             }
++            VStack(alignment: .leading, spacing: 4) {
++                HStack {
++                    Text("Zoom")
++                    Spacer()
++                    Text("\(Int((entry.effectiveDisplayZoom * 100).rounded()))%")
++                        .foregroundStyle(.secondary)
++                        .monospacedDigit()
++                    if entry.effectiveDisplayZoom > 1.005 {
++                        Button("100%") { entry.displayZoom = nil }
++                            .font(.caption)
++                            .buttonStyle(.borderless)
++                    }
++                }
++                Slider(
++                    value: Binding(
++                        get: { entry.effectiveDisplayZoom },
++                        set: { entry.displayZoom = $0 <= 1.005 ? nil : ($0 * 100).rounded() / 100 }
++                    ),
++                    in: LibraryEntry.displayZoomRange,
++                    step: 0.01
++                )
++                Text("100% = Fit, 133% = Fill. Values above 100% always scale from Fit.")
++                    .font(.caption).foregroundStyle(.secondary)
++            }
+             // Every setting here is the Desktop's too: its programs present through
+             // the same path, and its launch applies them like a game's
+             // (applyEnvironment, gameConfigText). check-frontend holds the parity.
+@@ -5992,6 +6031,21 @@ struct LibraryHUD: View {
+                             ForEach(DisplayMode.allCases, id: \.self) { mode in Label(mode.label, systemImage: mode.symbol).tag(mode) }
+                         }.pickerStyle(.menu).labelsHidden()
+                     }
++                    VStack(alignment: .leading, spacing: 4) {
++                        HStack {
++                            Text("Zoom")
++                            Spacer()
++                            Text("\(Int((model.displayZoom * 100).rounded()))%")
++                                .foregroundStyle(.secondary)
++                                .monospacedDigit()
++                            if model.displayZoom > 1.005 {
++                                Button("100%") { model.displayZoom = 1.0 }
++                                    .font(.caption)
++                                    .buttonStyle(.borderless)
++                            }
++                        }
++                        Slider(value: $model.displayZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
++                    }
+                 }
+                 Divider()
+                 // ml1133's ECO switch, live: the same as the developer overlay's ECO pill.
+diff --git a/tests/host/check-pointer-geometry.py b/tests/host/check-pointer-geometry.py
+index 24f36471c8..4276a8f08f 100644
+--- a/tests/host/check-pointer-geometry.py
++++ b/tests/host/check-pointer-geometry.py
+@@ -53,9 +53,11 @@ class UIView {
+     var size = CGSize(width: 1280, height: 720)
+     var aspect = CGSize.zero
+     var mode = DisplayMode.fit
++    var zoom: CGFloat = 1.0
+     func guestSize() -> CGSize { size }
+     func drawableAspect() -> CGSize { aspect }
+     func effectiveDisplayMode() -> DisplayMode { mode }
++    func effectiveDisplayZoom() -> CGFloat { zoom }
+     POINTER_RECT
+     GAME_RECT
+     func convert(_ point: CGPoint, to: Any?) -> CGPoint {
+@@ -172,6 +174,17 @@ class UIView {
+         }
+     }
+ }
++// Zoom > 1.0 always scales from Fit (never stacked on Fill/Stretch) and pointer mapping follows.
++view.size = CGSize(width: 1280, height: 720)
++view.mode = .fill
++view.zoom = 1.33
++let fitFrame = GameSurfaceLayout.rect(guest: view.size, aspect: view.aspect, bounds: view.bounds, mode: .fit)
++let zoomFrame = GameSurfaceLayout.rect(guest: view.size, aspect: view.aspect, bounds: view.bounds, mode: view.mode, zoom: view.zoom)
++assert(abs(zoomFrame.width - fitFrame.width * 1.33) < 1e-6 && abs(zoomFrame.height - fitFrame.height * 1.33) < 1e-6)
++expect(point(CGPoint(x: zoomFrame.minX, y: zoomFrame.minY)), (0, 0), "zoomed top-left")
++expect(point(CGPoint(x: zoomFrame.maxX, y: zoomFrame.maxY)), (1279, 719), "zoomed bottom-right")
++expect(point(CGPoint(x: zoomFrame.midX, y: zoomFrame.midY)), (640, 360), "zoomed centre")
++view.zoom = 1.0
+ // A mode change must affect the next point without restarting input.
+ view.mode = .stretch
+ view.size = CGSize(width: 1280, height: 720)

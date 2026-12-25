@@ -1,0 +1,22 @@
+From d483d326ba9f1167c3a7184fbc74671169b04466 Mon Sep 17 00:00:00 2001
+From: chuzihuang <dfgshigg@gmail.com>
+Date: Thu, 24 Dec 2026 18:02:16 -0600
+Subject: [PATCH] Map Magic Keyboard top-left key to ESC
+
+---
+ app/Madeira/HardwareInput.swift | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 4bc102b3ed..4211e48f46 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -210,7 +210,7 @@ enum HardwareKeyMap {
+         case 0x32: return 0xDC                       // non-US # / ~ (ISO): same VK
+         case 0x33: return 0xBA                       // VK_OEM_1       ;
+         case 0x34: return 0xDE                       // VK_OEM_7       '
+-        case 0x35: return 0xC0                       // VK_OEM_3       `
++        case 0x35: return 0x1B                       // VK_ESCAPE (Magic Keyboard top-left, no ESC key)
+         case 0x36: return 0xBC                       // VK_OEM_COMMA   ,
+         case 0x37: return 0xBE                       // VK_OEM_PERIOD  .
+         case 0x38: return 0xBF                       // VK_OEM_2       /
