@@ -1,0 +1,125 @@
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 160e0a7..0945d44 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -823,6 +823,17 @@ final class HardwareInput: ObservableObject {
+     // Defer Command until its partner is known: Command-V must not open the
+     // guest Start menu. A Command tap or another chord still reaches Windows.
+     private var deferredCommands: Set<Int32> = []
++    /// Keys posted through the direct path (fix3), still down in the guest.
++    /// Their ups may never arrive (menu opened, app backgrounded, keyboard
++    /// disconnected while held), so they are tracked and released together.
++    private var directKeys: Set<Int32> = []
++
++    private func releaseDirectKeys(_ why: String) {
++        guard !directKeys.isEmpty else { return }
++        for vk in directKeys { winios_post_key(vk, 0) }
++        log("released \(directKeys.count) direct key(s) (\(why))")
++        directKeys.removeAll()
++    }
+     private var pasteText = PasteQueue()
+     private var pasteTimer: Timer?
+     private var pasteInterval = 0.01
+@@ -1031,7 +1042,8 @@ final class HardwareInput: ObservableObject {
+     private func releaseAll(_ why: String) {
+         cancelPaste()
+         deferredCommands.removeAll()
+-        let had = keysPosted.down.count + buttonsPosted.down.count
++        let had = keysPosted.down.count + buttonsPosted.down.count + directKeys.count
++        releaseDirectKeys(why)
+         keys.focusLost()
+         pendingButtons.removeAll()
+         gameButtons.removeAll()
+@@ -1061,6 +1073,10 @@ final class HardwareInput: ObservableObject {
+     private func evaluateFocus(_ why: String) {
+         installTouchObserver()
+         let base = computeBaseFocus()
++        // Direct-posted keys must not stick when the menu opens or the app
++        // leaves the foreground: their ups would take the gated path (or
++        // never come) and the guest would keep them held.
++        if LibraryModel.shared.menu || !appActive { releaseDirectKeys(LibraryModel.shared.menu ? "menu" : "app inactive") }
+         let keyboard = base && !typingElsewhere() && !libraryTypingOwnsKeys
+         // iPhone: the AssistiveTouch pointer's hover ends whenever it stops
+         // against a screen edge, while GCMouse deltas keep coming; following
+@@ -1071,7 +1087,7 @@ final class HardwareInput: ObservableObject {
+         updateButtonPolling(active: Self.mouseRoutingEnabled && appActive && mouseConnected)
+         if keyboard != keyboardFocused {
+             keyboardFocused = keyboard
+-            if !keyboard { keys.focusLost(); deferredCommands.removeAll(); cancelPaste() }
++            if !keyboard { keys.focusLost(); deferredCommands.removeAll(); cancelPaste(); releaseDirectKeys("focus lost") }
+             syncKeys()
+             log("keyboard focus: \(keyboard ? "program" : "elsewhere") (\(why))")
+         }
+@@ -1172,6 +1188,7 @@ final class HardwareInput: ObservableObject {
+     }
+ 
+     private func detachKeyboard() {
++        releaseDirectKeys("keyboard disconnected")
+         cancelPaste()
+         deferredCommands.removeAll()
+         // A key held while the keyboard's battery dies never sends its up.
+@@ -1189,6 +1206,7 @@ final class HardwareInput: ObservableObject {
+         // raw HID usage so a wrong code is visible in madeira-log.
+         if (code.rawValue == 0x35 || code.rawValue == 0x32) && KeyRemap.mapTildeToEsc {
+             log("tilde-as-esc HID 0x\(String(code.rawValue, radix: 16)) pressed=\(pressed)")
++            if pressed { directKeys.insert(0x1B) } else { directKeys.remove(0x1B) }
+             winios_post_key(0x1B, pressed ? 1 : 0)
+             return
+         }
+@@ -1206,7 +1224,15 @@ final class HardwareInput: ObservableObject {
+         // Command chords keep the original deferred/paste handling.
+         if vk != 0x5B && vk != 0x5C && deferredCommands.isEmpty,
+            LibraryModel.shared.current != nil, !LibraryModel.shared.menu {
++            // Ctrl+Alt+P still toggles pointer lock (P swallowed, as in
++            // the gated path); Ctrl/Alt were direct-posted and tracked.
++            if pressed, Self.pointerLockAvailable,
++               HardwareKeyMap.isPointerLockChord(vk, held: directKeys.union(keys.physical)) {
++                togglePointerLock(why: "Ctrl+Alt+P")
++                return
++            }
+             if tickKeys <= 20 { log("key direct HID 0x\(String(code.rawValue, radix: 16)) vk=0x\(String(vk, radix: 16)) pressed=\(pressed) focused=\(keyboardFocused)") }
++            if pressed { directKeys.insert(vk) } else { directKeys.remove(vk) }
+             winios_post_key(vk, pressed ? 1 : 0)
+             return
+         }
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index d1931ec..87e2c40 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1034,7 +1034,8 @@ final class LibraryModel: ObservableObject {
+     @Published var displayMode = DisplayMode.fit {
+         didSet { if displayMode != oldValue { MetalBackedView.refreshDisplayMode(reason: "mode-toggle") } }
+     }
+-    /// Fit-based zoom factor (0.50-1.33; 1.00 = Fit, 1.33 = Fill).
++    /// Zoom factor (0.50-1.33; 1.00 = whole picture centred, below pulls
++    /// back, above pushes in and crops symmetrically).
+     @Published var displayZoom: Double = 1.0 {
+         didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
+     }
+@@ -4285,7 +4286,7 @@ struct LibraryDetail: View {
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
+-                Text("50%-133%. 100% = Fit, 133% = Fill. Zoom always scales from Fit, centred.")
++                Text("50%-133%. 100% = whole picture, centred. Below pulls back, above pushes in.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             // Every setting here is the Desktop's too: its programs present through
+@@ -6046,7 +6047,7 @@ struct LibraryHUD: View {
+                         Slider(value: $model.displayZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
+-                Text("50%-133%. 100% = Fit. Applies at once, centred.").font(.caption).foregroundStyle(.secondary)
++                Text("50%-133%. 100% = whole picture. Below pulls back, above pushes in. Applies at once, centred.").font(.caption).foregroundStyle(.secondary)
+                 KeyRemapSettings()
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
+@@ -6173,7 +6174,7 @@ struct LibraryHUD: View {
+                         UserDefaults.standard.synchronize()
+                         exit(0)
+                     } label: {
+-                        Label("Close game, back to library", systemImage: "xmark.octagon").foregroundStyle(.red)
++                        Label("Close Madeira", systemImage: "xmark.octagon").foregroundStyle(.red)
+                     }.tint(.red)
+                     Text("The game did not respond to Quit game. This closes Madeira at once: unsaved progress, and settings the game changed in this session, are lost.")
+                         .font(.caption).foregroundStyle(.secondary)
