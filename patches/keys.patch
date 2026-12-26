@@ -1,91 +1,8 @@
---- a/app/Madeira/Library.swift
-+++ b/app/Madeira/Library.swift
-@@ -1040,7 +1040,7 @@
-     /// Quit game was asked for and the program is still running after `forceCloseAfter`
-     /// seconds: a frozen program never handles Alt+F4, so the menu offers to close Madeira.
-     @Published var forceCloseOffered = false
--    static let forceCloseAfter: TimeInterval = 10
-+    static let forceCloseAfter: TimeInterval = 3
-     /// A Dock session whose game ended: Madeira Dock shut Valve's client down, and
-     /// explorer's desktop is asked to close so the session returns to the library.
-     /// Close Madeira is offered if the session is still up `forceCloseAfter` seconds later.
-@@ -1801,6 +1801,7 @@
-         if current != nil, !forceCloseOffered, let asked = quitRequestedAt,
-            Date().timeIntervalSince(asked) > Self.forceCloseAfter {
-             forceCloseOffered = true
-+            menu = true
-             sessionMessage = L("The game did not close. Open the menu to force-close Madeira.")
-             fputs("[frontend] still running \(Int(Self.forceCloseAfter)) s after the close request; force close offered\n", stderr)
-         }
-@@ -4275,6 +4276,7 @@
- 
-     @ViewBuilder private var controlsPage: some View {
-         Section("On screen") {
-+            KeyRemapSettings()
-             if GamepadInput.keyboardMouseAvailable {
-                 ControllerModeChoice(mode: $entry.controllerMode)
-                 if entry.controllerMode == "dinput" {
-@@ -5607,6 +5609,27 @@
- /// Everything the library draws over a running session: the starting screen,
- /// the menu button, the performance overlay, live logs and the in-game menu.
- /// It lives in TouchControlsOverlay's window, which is above the game surface.
-+struct KeyRemapSettings: View {
-+    @AppStorage("mapTildeToEsc") private var mapTildeToEsc = true
-+    @State private var remaps: [String: String] = KeyRemap.remaps
-+    private let letters = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"]
-+    var body: some View {
-+        Toggle("Map ~ to Esc", isOn: $mapTildeToEsc)
-+        Text("On: the top-left ~ key acts as Esc. Off: it types ` and ~ again.")
-+            .font(.caption).foregroundStyle(.secondary)
-+        ForEach(["W","A","S","D","B","X","K"], id: \.self) { key in
-+            Picker("Key \(key) acts as", selection: Binding(
-+                get: { remaps[key] ?? key },
-+                set: { value in
-+                    if value == key { remaps.removeValue(forKey: key) } else { remaps[key] = value }
-+                    UserDefaults.standard.set(remaps, forKey: "keyRemaps")
-+                })) {
-+                ForEach(letters, id: \.self) { Text($0).tag($0) }
-+            }.pickerStyle(.menu)
-+        }
-+    }
-+}
-+
- struct LibraryHUD: View {
-     /// Top offset for the overlays pinned to the top edge. This HUD ignores the
-     /// safe area, and with the game view in portrait its reported top inset can
-@@ -5983,6 +6006,15 @@
-         ScrollView {
-             VStack(alignment: .leading, spacing: 18) {
-                 HStack { Label("Session", systemImage: "gamecontroller.fill").font(.title2.bold()); Spacer(); Button("Done") { model.menu = false }.buttonStyle(.bordered) }
-+                LabeledContent("Zoom") {
-+                    HStack {
-+                        Text("\(Int((model.displayZoom * 100).rounded()))%")
-+                        Slider(value: $model.displayZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
-+                    }
-+                }
-+                Text("50%-133%. 100% = Fit. Applies at once, centred.").font(.caption).foregroundStyle(.secondary)
-+                KeyRemapSettings()
-+                Divider()
-                 // The controls come first, the easiest to reach; the overlay settings last.
-                 Toggle("Touch controls", isOn: $controls.visible)
-                 // The named layouts (Xbox controller, custom ones) live here in a session: this
-@@ -6096,6 +6128,13 @@
-                     Label("Quit game", systemImage: "stop.circle").foregroundStyle(.red)
-                 }.tint(.red)
-                 Text("Closes the running session. Unsaved progress will be lost.").font(.caption).foregroundStyle(.secondary)
-+                Button(role: .destructive) {
-+                    LogStore.shared.log("[frontend] force close from Session menu; closing Madeira", level: .error)
-+                    exit(0)
-+                } label: {
-+                    Label("Force close Madeira", systemImage: "xmark.octagon").foregroundStyle(.red)
-+                }.tint(.red)
-+                Text("Use this if Quit game does nothing. Closes Madeira at once; unsaved progress is lost.").font(.caption).foregroundStyle(.secondary)
-                 if model.dockGameEnded {
-                     Button {
-                         LogStore.shared.log("[frontend] closing Madeira after the Dock game ended")
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 8c0f032..4f1e97e 100644
 --- a/app/Madeira/HardwareInput.swift
 +++ b/app/Madeira/HardwareInput.swift
-@@ -185,11 +185,29 @@
+@@ -185,11 +185,39 @@ struct PasteQueue {
      mutating func cancel() { active = nil; pending.removeAll() }
  }
  
@@ -98,8 +15,18 @@
 +    }
 +    static func apply(letterVK vk: Int32) -> Int32 {
 +        guard let ch = UnicodeScalar(UInt32(vk)) else { return vk }
-+        if let target = remaps[String(Character(ch))], let t = target.unicodeScalars.first {
-+            return Int32(t.value)
++        if let target = remaps[String(Character(ch))] {
++            switch target {
++            case "Up": return 0x26
++            case "Down": return 0x28
++            case "Left": return 0x25
++            case "Right": return 0x27
++            case "Return": return 0x0D
++            case "Space": return 0x20
++            case "Ctrl": return 0x11
++            default:
++                if let t = target.unicodeScalars.first { return Int32(t.value) }
++            }
 +        }
 +        return vk
 +    }
@@ -115,7 +42,7 @@
          switch u {
          // 0x04-0x1D: a-z. HID is alphabetical, VK_A..VK_Z is 0x41..0x5A.
          case 0x04...0x1D: return Int32(0x41 + (u - 0x04))
-@@ -207,10 +225,10 @@
+@@ -207,10 +235,10 @@ enum HardwareKeyMap {
          case 0x2F: return 0xDB                       // VK_OEM_4       [
          case 0x30: return 0xDD                       // VK_OEM_6       ]
          case 0x31: return 0xDC                       // VK_OEM_5       backslash
@@ -128,3 +55,98 @@
          case 0x36: return 0xBC                       // VK_OEM_COMMA   ,
          case 0x37: return 0xBE                       // VK_OEM_PERIOD  .
          case 0x38: return 0xBF                       // VK_OEM_2       /
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index b7ca472..e7eba43 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1801,6 +1801,7 @@ final class LibraryModel: ObservableObject {
+         if current != nil, !forceCloseOffered, let asked = quitRequestedAt,
+            Date().timeIntervalSince(asked) > Self.forceCloseAfter {
+             forceCloseOffered = true
++            menu = true
+             sessionMessage = L("The game did not close. Open the menu to force-close Madeira.")
+             fputs("[frontend] still running \(Int(Self.forceCloseAfter)) s after the close request; force close offered\n", stderr)
+         }
+@@ -4275,6 +4276,7 @@ struct LibraryDetail: View {
+ 
+     @ViewBuilder private var controlsPage: some View {
+         Section("On screen") {
++            KeyRemapSettings()
+             if GamepadInput.keyboardMouseAvailable {
+                 ControllerModeChoice(mode: $entry.controllerMode)
+                 if entry.controllerMode == "dinput" {
+@@ -5607,6 +5609,29 @@ struct LibraryFloatingItem: View {
+ /// Everything the library draws over a running session: the starting screen,
+ /// the menu button, the performance overlay, live logs and the in-game menu.
+ /// It lives in TouchControlsOverlay's window, which is above the game surface.
++struct KeyRemapSettings: View {
++    @AppStorage("mapTildeToEsc") private var mapTildeToEsc = true
++    @State private var remaps: [String: String] = KeyRemap.remaps
++    private let targets = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z","Up","Down","Left","Right","Return","Space","Ctrl"]
++    var body: some View {
++        Toggle("Map ~ to Esc", isOn: $mapTildeToEsc)
++        Text("On: the top-left ~ key acts as Esc. Off: it types ` and ~ again.")
++            .font(.caption).foregroundStyle(.secondary)
++        DisclosureGroup("Key remapping") {
++        ForEach(["W","A","S","D","B","X","K"], id: \.self) { key in
++            Picker("Key \(key) acts as", selection: Binding(
++                get: { remaps[key] ?? key },
++                set: { value in
++                    if value == key { remaps.removeValue(forKey: key) } else { remaps[key] = value }
++                    UserDefaults.standard.set(remaps, forKey: "keyRemaps")
++                })) {
++                ForEach(targets, id: \.self) { Text($0).tag($0) }
++            }.pickerStyle(.menu)
++        }
++        }
++    }
++}
++
+ struct LibraryHUD: View {
+     /// Top offset for the overlays pinned to the top edge. This HUD ignores the
+     /// safe area, and with the game view in portrait its reported top inset can
+@@ -5983,6 +6008,15 @@ struct LibraryHUD: View {
+         ScrollView {
+             VStack(alignment: .leading, spacing: 18) {
+                 HStack { Label("Session", systemImage: "gamecontroller.fill").font(.title2.bold()); Spacer(); Button("Done") { model.menu = false }.buttonStyle(.bordered) }
++                LabeledContent("Zoom") {
++                    HStack {
++                        Text("\(Int((model.displayZoom * 100).rounded()))%")
++                        Slider(value: $model.displayZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
++                    }
++                }
++                Text("50%-133%. 100% = Fit. Applies at once, centred.").font(.caption).foregroundStyle(.secondary)
++                KeyRemapSettings()
++                Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
+                 Toggle("Touch controls", isOn: $controls.visible)
+                 // The named layouts (Xbox controller, custom ones) live here in a session: this
+@@ -6081,6 +6115,18 @@ struct LibraryHUD: View {
+                     Label("Quit game", systemImage: "stop.circle").foregroundStyle(.red)
+                 }.tint(.red)
+                 Text("Closes the running session. Unsaved progress will be lost.").font(.caption).foregroundStyle(.secondary)
++                if !model.forceCloseOffered && !model.dockGameEnded {
++                    Button(role: .destructive) {
++                        LogStore.shared.log("[frontend] force close from Session menu; closing Madeira", level: .error)
++                        model.saveCurrentProfile()
++                        LibraryFileWriter.drain()
++                        UserDefaults.standard.synchronize()
++                        exit(0)
++                    } label: {
++                        Label("Force close Madeira", systemImage: "xmark.octagon").foregroundStyle(.red)
++                    }.tint(.red)
++                    Text("Use this if Quit game does nothing. Saves Madeira settings, then closes at once; unsaved game progress is lost.").font(.caption).foregroundStyle(.secondary)
++                }
+                 if model.dockGameEnded {
+                     Button {
+                         LogStore.shared.log("[frontend] closing Madeira after the Dock game ended")
+@@ -6093,6 +6139,9 @@ struct LibraryHUD: View {
+                 } else if model.forceCloseOffered {
+                     Button(role: .destructive) {
+                         LogStore.shared.log("[frontend] force close: the program ignored the close request; closing Madeira", level: .error)
++                        model.saveCurrentProfile()
++                        LibraryFileWriter.drain()
++                        UserDefaults.standard.synchronize()
+                         exit(0)
+                     } label: {
+                         Label("Force close Madeira", systemImage: "xmark.octagon").foregroundStyle(.red)
