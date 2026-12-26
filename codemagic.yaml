@@ -38,7 +38,7 @@ workflows:
           git submodule sync --recursive
           git submodule update --init --recursive --force
           # Xcode 26.5 Metal accepts 4-arg atomics; dxmt shader uses 5th flags arg (none = default)
-          python3 -c "import pathlib; [p.write_text(p.read_text().replace(', __METAL_MEMORY_FLAGS_NONE__','')) for p in pathlib.Path('dxmt').rglob('*.metal')]"
+          python3 -c "import pathlib,re;p=pathlib.Path('tools/build/build-shader-headers.sh');s=p.read_text();s,n=re.subn(r'(?ms)^python3 - .*?^PY\n','',s);assert n==1;p.write_text(s)"
           grep -n "__metal_atomic_fetch_add_explicit" dxmt/src/airconv/shaders/air_tessellation.metal
           if [ -d toolchains/llvm-project ] && [ ! -d toolchains/llvm-project/.git ]; then rm -rf toolchains/llvm-project; fi
           xcodebuild -downloadComponent MetalToolchain || true
