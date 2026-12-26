@@ -7,7 +7,7 @@ workflows:
       cache_paths:
         - $HOME/Library/Caches/Homebrew
     environment:
-      xcode: 27.3
+      xcode: 26.6
       vars:
         CM_CLONE_UNSHALLOW: "true"
         CM_RECURSIVE_SUBMODULE_INIT: "false"
@@ -42,6 +42,7 @@ workflows:
           xcrun -sdk macosx metal --version || true
           ls madeira-dock wine FEX dxmt
           xcodebuild -version
+          git rev-parse HEAD; git submodule status
           tools/build-ipa.sh
     artifacts:
       - dist/Madeira.ipa
