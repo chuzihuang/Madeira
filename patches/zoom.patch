@@ -1,15 +1,15 @@
 From f5edaf46b74ffe6a075d9b51c29eb1cb4b94a8bc Mon Sep 17 00:00:00 2001
 From: chuzihuang <372528198+chuzihuang@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 06:08:40 +0000
-Subject: [PATCH] Add Fit-based Zoom slider (100%-133%) to Aspect & scaling
+Subject: [PATCH] Add Fit-based Zoom slider (50%-133%) to Aspect & scaling
  with per-game save and pointer mapping
 
 ---
  app/Madeira/ContentView.swift        | 14 +++++--
  app/Madeira/GuestDisplay.swift       | 16 ++++----
  app/Madeira/Library.swift            | 56 +++++++++++++++++++++++++++-
- tests/host/check-pointer-geometry.py | 13 +++++++
- 4 files changed, 87 insertions(+), 12 deletions(-)
+ tests/host/check-pointer-geometry.py | 16 ++++++++
+ 4 files changed, 90 insertions(+), 12 deletions(-)
 
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
 index 0c8531537d..1aa8be0346 100644
@@ -64,8 +64,8 @@ index 277db9002d..0f98870349 100644
                bounds.width > 0, bounds.height > 0 else { return bounds }
 -        if mode == .stretch { return bounds }
 -        let useDrawable = mode == .aspect && aspect.width > 0 && aspect.height > 0
-+        let z = max(zoom, 1.0)
-+        let effectiveMode: DisplayMode = z > 1.0001 ? .fit : mode
++        let z = min(max(zoom, 0.5), 1.33)
++        let effectiveMode: DisplayMode = abs(z - 1.0) > 0.0001 ? .fit : mode
 +        if effectiveMode == .stretch { return bounds }
 +        let useDrawable = effectiveMode == .aspect && aspect.width > 0 && aspect.height > 0
          let shape = useDrawable ? aspect : guest
@@ -96,7 +96,7 @@ index 651c0d2515..9310c229fe 100644
      var resolution = ResolutionChoices.defaultValue
      /// How the monitor is scaled to the screen (DisplayMode raw value; nil = Fit).
      var display: String?
-+    /// Per-game Fit-based zoom factor (1.00 = Fit, 1.33 = Fill; nil = 1.00).
++    /// Per-game Fit-based zoom factor (0.50-1.33; 1.00 = Fit; nil = 1.00).
 +    var displayZoom: Double?
      /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
      var fpsMode = 1
@@ -105,7 +105,7 @@ index 651c0d2515..9310c229fe 100644
      }
  
      var displayMode: DisplayMode { display.flatMap(DisplayMode.init(rawValue:)) ?? .fit }
-+    static let displayZoomRange: ClosedRange<Double> = 1.0...1.33
++    static let displayZoomRange: ClosedRange<Double> = 0.5...1.33
 +    var effectiveDisplayZoom: Double {
 +        min(max(displayZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
 +    }
@@ -116,7 +116,7 @@ index 651c0d2515..9310c229fe 100644
      @Published var displayMode = DisplayMode.fit {
          didSet { if displayMode != oldValue { MetalBackedView.refreshDisplayMode(reason: "mode-toggle") } }
      }
-+    /// Fit-based zoom factor (1.00 = Fit, 1.33 = Fill).
++    /// Fit-based zoom factor (0.50-1.33; 1.00 = Fit, 1.33 = Fill).
 +    @Published var displayZoom: Double = 1.0 {
 +        didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
 +    }
@@ -138,7 +138,7 @@ index 651c0d2515..9310c229fe 100644
 -            if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") { entry.display = displayMode.rawValue }
 +            if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") {
 +                entry.display = displayMode.rawValue
-+                entry.displayZoom = displayZoom > 1.005 ? (displayZoom * 100).rounded() / 100 : nil
++                entry.displayZoom = abs(displayZoom - 1.0) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
 +            }
              save(entry)
          }
@@ -162,7 +162,7 @@ index 651c0d2515..9310c229fe 100644
 +                    Text("\(Int((entry.effectiveDisplayZoom * 100).rounded()))%")
 +                        .foregroundStyle(.secondary)
 +                        .monospacedDigit()
-+                    if entry.effectiveDisplayZoom > 1.005 {
++                    if abs(entry.effectiveDisplayZoom - 1.0) > 0.005 {
 +                        Button("100%") { entry.displayZoom = nil }
 +                            .font(.caption)
 +                            .buttonStyle(.borderless)
@@ -171,12 +171,12 @@ index 651c0d2515..9310c229fe 100644
 +                Slider(
 +                    value: Binding(
 +                        get: { entry.effectiveDisplayZoom },
-+                        set: { entry.displayZoom = $0 <= 1.005 ? nil : ($0 * 100).rounded() / 100 }
++                        set: { entry.displayZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
 +                    ),
 +                    in: LibraryEntry.displayZoomRange,
 +                    step: 0.01
 +                )
-+                Text("100% = Fit, 133% = Fill. Values above 100% always scale from Fit.")
++                Text("50%-133%. 100% = Fit, 133% = Fill. Zoom always scales from Fit, centred.")
 +                    .font(.caption).foregroundStyle(.secondary)
 +            }
              // Every setting here is the Desktop's too: its programs present through
@@ -193,7 +193,7 @@ index 651c0d2515..9310c229fe 100644
 +                            Text("\(Int((model.displayZoom * 100).rounded()))%")
 +                                .foregroundStyle(.secondary)
 +                                .monospacedDigit()
-+                            if model.displayZoom > 1.005 {
++                            if abs(model.displayZoom - 1.0) > 0.005 {
 +                                Button("100%") { model.displayZoom = 1.0 }
 +                                    .font(.caption)
 +                                    .buttonStyle(.borderless)
@@ -220,7 +220,7 @@ index 24f36471c8..4276a8f08f 100644
      POINTER_RECT
      GAME_RECT
      func convert(_ point: CGPoint, to: Any?) -> CGPoint {
-@@ -172,6 +174,17 @@ class UIView {
+@@ -172,6 +174,20 @@ class UIView {
          }
      }
  }
@@ -234,6 +234,9 @@ index 24f36471c8..4276a8f08f 100644
 +expect(point(CGPoint(x: zoomFrame.minX, y: zoomFrame.minY)), (0, 0), "zoomed top-left")
 +expect(point(CGPoint(x: zoomFrame.maxX, y: zoomFrame.maxY)), (1279, 719), "zoomed bottom-right")
 +expect(point(CGPoint(x: zoomFrame.midX, y: zoomFrame.midY)), (640, 360), "zoomed centre")
++view.zoom = 0.5
++let shrinkFrame = GameSurfaceLayout.rect(guest: view.size, aspect: view.aspect, bounds: view.bounds, mode: view.mode, zoom: view.zoom)
++assert(abs(shrinkFrame.width - fitFrame.width * 0.5) < 1e-6 && abs(shrinkFrame.midX - fitFrame.midX) < 1e-6 && abs(shrinkFrame.midY - fitFrame.midY) < 1e-6)
 +view.zoom = 1.0
  // A mode change must affect the next point without restarting input.
  view.mode = .stretch
