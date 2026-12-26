@@ -1,0 +1,42 @@
+diff --git a/app/Madeira/FPSOverlay.swift b/app/Madeira/FPSOverlay.swift
+index 69481f4..d373907 100644
+--- a/app/Madeira/FPSOverlay.swift
++++ b/app/Madeira/FPSOverlay.swift
+@@ -32,7 +32,7 @@ final class ProMotionIntent {
+     static var panelMaxFPS: Int { UIScreen.main.maximumFramesPerSecond }
+ 
+     /// The opt-in above; read when a session's pacing is applied.
+-    static var holdMaximum: Bool { MadeiraConfig.flag("MADEIRA_PROMOTE", fallback: false) }
++    static var holdMaximum: Bool { MadeiraConfig.flag("MADEIRA_PROMOTE", fallback: panelMaxFPS > 60) } // perf patch: default on for 120Hz panels (M2 iPad Pro); Settings toggle writes explicit 0 to opt out
+ 
+     /// ml2020: hold the panel at 60 Hz under the 60 and 30 caps too. Without any
+     /// display link a ProMotion iPhone lets the panel idle once nothing drives
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 35cb4f1..408864e 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -780,6 +780,10 @@ struct LibraryEntry: Codable, Identifiable {
+ 
+     /// Runs on the launch worker, before the JIT pool is taken.
+     func applyEnvironment() {
++        // perf patch: Eco mode (low-priority game threads) is off unless
++        // madeira.cfg explicitly enables it; a leftover in-game Eco toggle
++        // from a previous session must not slow scene transitions.
++        if !MadeiraConfig.bool("eco", default: false) { madeira_set_eco(0) }
+         configureLaunch()
+         // MADEIRA_ARGS now holds an Epic game's sign-in code; nothing else needs it.
+         Self.setTransientArguments(nil, for: id)
+@@ -5009,11 +5013,11 @@ struct DisplayRateSettings: View {
+         Section {
+             Toggle("Hold the display at its maximum rate", isOn: Binding(get: { hold }, set: { on in
+                 hold = on
+-                MadeiraConfig.set("env.MADEIRA_PROMOTE", on ? "1" : nil)
++                MadeiraConfig.set("env.MADEIRA_PROMOTE", on ? "1" : "0")
+                 LogStore.shared.log("[runtime-settings] promote=\(on ? 1 : 0)")
+             }))
+         } header: { Text("Display") } footer: {
+-            Text("Off by default. On a 120 Hz display, keeps the panel at 120 Hz during a game's 60 FPS limit so a frame that misses one refresh waits 8 ms instead of 17 ms. Uses more power.")
++            Text("On by default on 120 Hz displays (perf patch). On a 120 Hz display, keeps the panel at 120 Hz during a game's 60 FPS limit so a frame that misses one refresh waits 8 ms instead of 17 ms. Uses more power.")
+         }
+     }
+ }
