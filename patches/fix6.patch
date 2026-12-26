@@ -1,0 +1,13 @@
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 58669e6..72bb6f6 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -1184,6 +1184,8 @@ final class HardwareInput: ObservableObject {
+         // the game view can hold first responder: that is what makes the
+         // Esc UIKeyCommand (ContentView) win over iOS's cancel/dismiss.
+         if LibraryModel.shared.current != nil, !LibraryModel.shared.menu,
++           LibraryKeyboard.input?.isFirstResponder != true,
++           !typingElsewhere(),
+            let v = MetalBackedView.keyboardTarget, v.window != nil, !v.isFirstResponder {
+             v.becomeFirstResponder()
+         }
