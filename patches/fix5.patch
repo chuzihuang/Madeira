@@ -1,0 +1,159 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 1aa8be0..da9621f 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -139,8 +139,14 @@ final class MetalBackedView: UIView {
+     override var keyCommands: [UIKeyCommand]? {
+         let command = UIKeyCommand(input: "v", modifierFlags: .command, action: #selector(paste(_:)))
+         command.wantsPriorityOverSystemBehavior = true
+-        return [command]
+-    }
++        // Swallow iOS's Esc-as-cancel/dismiss (it exited the game screen):
++        // the Esc itself reaches the game through GCKeyboard's original
++        // path as VK_ESCAPE, so it only exits the in-game screen.
++        let escape = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(escapeKey(_:)))
++        escape.wantsPriorityOverSystemBehavior = true
++        return [command, escape]
++    }
++    @objc private func escapeKey(_ sender: Any?) {}
+     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+         if action == #selector(paste(_:)) { return HardwareInput.shared.canPaste && UIPasteboard.general.hasStrings }
+         return super.canPerformAction(action, withSender: sender)
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 0945d44..58669e6 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -823,17 +823,10 @@ final class HardwareInput: ObservableObject {
+     // Defer Command until its partner is known: Command-V must not open the
+     // guest Start menu. A Command tap or another chord still reaches Windows.
+     private var deferredCommands: Set<Int32> = []
+-    /// Keys posted through the direct path (fix3), still down in the guest.
+-    /// Their ups may never arrive (menu opened, app backgrounded, keyboard
+-    /// disconnected while held), so they are tracked and released together.
+-    private var directKeys: Set<Int32> = []
+-
+-    private func releaseDirectKeys(_ why: String) {
+-        guard !directKeys.isEmpty else { return }
+-        for vk in directKeys { winios_post_key(vk, 0) }
+-        log("released \(directKeys.count) direct key(s) (\(why))")
+-        directKeys.removeAll()
+-    }
++    /// Independent counter for key-arrival logging: tickKeys is reset by
++    /// the 1s ticker, so it cannot bound a "first N keys" trace.
++    private var keyLogCount = 0
++    private var focusPollCount = 0
+     private var pasteText = PasteQueue()
+     private var pasteTimer: Timer?
+     private var pasteInterval = 0.01
+@@ -1042,8 +1035,7 @@ final class HardwareInput: ObservableObject {
+     private func releaseAll(_ why: String) {
+         cancelPaste()
+         deferredCommands.removeAll()
+-        let had = keysPosted.down.count + buttonsPosted.down.count + directKeys.count
+-        releaseDirectKeys(why)
++        let had = keysPosted.down.count + buttonsPosted.down.count
+         keys.focusLost()
+         pendingButtons.removeAll()
+         gameButtons.removeAll()
+@@ -1073,10 +1065,6 @@ final class HardwareInput: ObservableObject {
+     private func evaluateFocus(_ why: String) {
+         installTouchObserver()
+         let base = computeBaseFocus()
+-        // Direct-posted keys must not stick when the menu opens or the app
+-        // leaves the foreground: their ups would take the gated path (or
+-        // never come) and the guest would keep them held.
+-        if LibraryModel.shared.menu || !appActive { releaseDirectKeys(LibraryModel.shared.menu ? "menu" : "app inactive") }
+         let keyboard = base && !typingElsewhere() && !libraryTypingOwnsKeys
+         // iPhone: the AssistiveTouch pointer's hover ends whenever it stops
+         // against a screen edge, while GCMouse deltas keep coming; following
+@@ -1087,7 +1075,7 @@ final class HardwareInput: ObservableObject {
+         updateButtonPolling(active: Self.mouseRoutingEnabled && appActive && mouseConnected)
+         if keyboard != keyboardFocused {
+             keyboardFocused = keyboard
+-            if !keyboard { keys.focusLost(); deferredCommands.removeAll(); cancelPaste(); releaseDirectKeys("focus lost") }
++            if !keyboard { keys.focusLost(); deferredCommands.removeAll(); cancelPaste() }
+             syncKeys()
+             log("keyboard focus: \(keyboard ? "program" : "elsewhere") (\(why))")
+         }
+@@ -1139,7 +1127,14 @@ final class HardwareInput: ObservableObject {
+     private func updateFocusTimer() {
+         let want = Self.enabled && (keyboardConnected || mouseConnected || PadStickMouse.shared.controllerConnected)
+         if want, focusTimer == nil {
+-            let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.refreshFocus("poll") }
++            let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
++                guard let self else { return }
++                self.refreshFocus("poll")
++                // Re-wire GCKeyboard every 5s: a dead keyChangedHandler
++                // (keyboard slept/woke) otherwise stays dead all session.
++                self.focusPollCount += 1
++                if self.focusPollCount % 20 == 0 { self.attachKeyboard(GCKeyboard.coalesced) }
++            }
+             RunLoop.main.add(t, forMode: .common)
+             focusTimer = t
+         } else if !want, let t = focusTimer {
+@@ -1185,10 +1180,16 @@ final class HardwareInput: ObservableObject {
+             log("keyboard connected: \(kb.vendorName ?? "keyboard")")
+             refreshFocus("keyboard connected")
+         }
++        // With a hardware keyboard attached iOS hides the software one, so
++        // the game view can hold first responder: that is what makes the
++        // Esc UIKeyCommand (ContentView) win over iOS's cancel/dismiss.
++        if LibraryModel.shared.current != nil, !LibraryModel.shared.menu,
++           let v = MetalBackedView.keyboardTarget, v.window != nil, !v.isFirstResponder {
++            v.becomeFirstResponder()
++        }
+     }
+ 
+     private func detachKeyboard() {
+-        releaseDirectKeys("keyboard disconnected")
+         cancelPaste()
+         deferredCommands.removeAll()
+         // A key held while the keyboard's battery dies never sends its up.
+@@ -1201,15 +1202,9 @@ final class HardwareInput: ObservableObject {
+ 
+     private func key(_ code: GCKeyCode, _ pressed: Bool) {
+         tickKeys += 1
+-        // Magic Keyboard top-left (~) as Esc: post directly, bypassing the
+-        // focus/deferred-command gating that can swallow it, and log the
+-        // raw HID usage so a wrong code is visible in madeira-log.
+-        if (code.rawValue == 0x35 || code.rawValue == 0x32) && KeyRemap.mapTildeToEsc {
+-            log("tilde-as-esc HID 0x\(String(code.rawValue, radix: 16)) pressed=\(pressed)")
+-            if pressed { directKeys.insert(0x1B) } else { directKeys.remove(0x1B) }
+-            winios_post_key(0x1B, pressed ? 1 : 0)
+-            return
+-        }
++        // Magic Keyboard top-left (~) maps to VK_ESCAPE in HardwareKeyMap
++        // (mapTildeToEsc) and travels the ORIGINAL gated path below: the
++        // fix3/fix4 direct-post path broke a keyboard that worked stock.
+         guard let vk = HardwareKeyMap.vk(forHIDUsage: code.rawValue) else {
+             // An unmapped key is a key the program did not receive; the usage
+             // number names it exactly.
+@@ -1217,24 +1212,11 @@ final class HardwareInput: ObservableObject {
+             return
+         }
+         refreshFocus("key")
+-        // Magic Keyboard: only Space reached the game; other keys were
+-        // swallowed by the focus gate (blocked while unfocused, and a
+-        // blocked press stays blocked). During a session with the menu
+-        // closed, post plain keys directly like the ~-as-Esc path.
+-        // Command chords keep the original deferred/paste handling.
+-        if vk != 0x5B && vk != 0x5C && deferredCommands.isEmpty,
+-           LibraryModel.shared.current != nil, !LibraryModel.shared.menu {
+-            // Ctrl+Alt+P still toggles pointer lock (P swallowed, as in
+-            // the gated path); Ctrl/Alt were direct-posted and tracked.
+-            if pressed, Self.pointerLockAvailable,
+-               HardwareKeyMap.isPointerLockChord(vk, held: directKeys.union(keys.physical)) {
+-                togglePointerLock(why: "Ctrl+Alt+P")
+-                return
++        if pressed {
++            keyLogCount += 1
++            if keyLogCount <= 20 {
++                log("key HID 0x\(String(code.rawValue, radix: 16)) vk=0x\(String(vk, radix: 16)) focused=\(keyboardFocused)")
+             }
+-            if tickKeys <= 20 { log("key direct HID 0x\(String(code.rawValue, radix: 16)) vk=0x\(String(vk, radix: 16)) pressed=\(pressed) focused=\(keyboardFocused)") }
+-            if pressed { directKeys.insert(vk) } else { directKeys.remove(vk) }
+-            winios_post_key(vk, pressed ? 1 : 0)
+-            return
+         }
+         let isCommand = vk == 0x5B || vk == 0x5C
+         if !pressed, deferredCommands.remove(vk) != nil,
