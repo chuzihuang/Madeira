@@ -7,7 +7,7 @@ workflows:
       cache_paths:
         - $HOME/Library/Caches/Homebrew
     environment:
-      xcode: 27.3
+      xcode: 26.5
       vars:
         CM_CLONE_UNSHALLOW: "true"
         CM_RECURSIVE_SUBMODULE_INIT: "false"
