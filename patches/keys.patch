@@ -1,0 +1,130 @@
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1040,7 +1040,7 @@
+     /// Quit game was asked for and the program is still running after `forceCloseAfter`
+     /// seconds: a frozen program never handles Alt+F4, so the menu offers to close Madeira.
+     @Published var forceCloseOffered = false
+-    static let forceCloseAfter: TimeInterval = 10
++    static let forceCloseAfter: TimeInterval = 3
+     /// A Dock session whose game ended: Madeira Dock shut Valve's client down, and
+     /// explorer's desktop is asked to close so the session returns to the library.
+     /// Close Madeira is offered if the session is still up `forceCloseAfter` seconds later.
+@@ -1801,6 +1801,7 @@
+         if current != nil, !forceCloseOffered, let asked = quitRequestedAt,
+            Date().timeIntervalSince(asked) > Self.forceCloseAfter {
+             forceCloseOffered = true
++            menu = true
+             sessionMessage = L("The game did not close. Open the menu to force-close Madeira.")
+             fputs("[frontend] still running \(Int(Self.forceCloseAfter)) s after the close request; force close offered\n", stderr)
+         }
+@@ -4275,6 +4276,7 @@
+ 
+     @ViewBuilder private var controlsPage: some View {
+         Section("On screen") {
++            KeyRemapSettings()
+             if GamepadInput.keyboardMouseAvailable {
+                 ControllerModeChoice(mode: $entry.controllerMode)
+                 if entry.controllerMode == "dinput" {
+@@ -5607,6 +5609,27 @@
+ /// Everything the library draws over a running session: the starting screen,
+ /// the menu button, the performance overlay, live logs and the in-game menu.
+ /// It lives in TouchControlsOverlay's window, which is above the game surface.
++struct KeyRemapSettings: View {
++    @AppStorage("mapTildeToEsc") private var mapTildeToEsc = true
++    @State private var remaps: [String: String] = KeyRemap.remaps
++    private let letters = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"]
++    var body: some View {
++        Toggle("Map ~ to Esc", isOn: $mapTildeToEsc)
++        Text("On: the top-left ~ key acts as Esc. Off: it types ` and ~ again.")
++            .font(.caption).foregroundStyle(.secondary)
++        ForEach(["W","A","S","D","B","X","K"], id: \.self) { key in
++            Picker("Key \(key) acts as", selection: Binding(
++                get: { remaps[key] ?? key },
++                set: { value in
++                    if value == key { remaps.removeValue(forKey: key) } else { remaps[key] = value }
++                    UserDefaults.standard.set(remaps, forKey: "keyRemaps")
++                })) {
++                ForEach(letters, id: \.self) { Text($0).tag($0) }
++            }.pickerStyle(.menu)
++        }
++    }
++}
++
+ struct LibraryHUD: View {
+     /// Top offset for the overlays pinned to the top edge. This HUD ignores the
+     /// safe area, and with the game view in portrait its reported top inset can
+@@ -5983,6 +6006,15 @@
+         ScrollView {
+             VStack(alignment: .leading, spacing: 18) {
+                 HStack { Label("Session", systemImage: "gamecontroller.fill").font(.title2.bold()); Spacer(); Button("Done") { model.menu = false }.buttonStyle(.bordered) }
++                LabeledContent("Zoom") {
++                    HStack {
++                        Text("\(Int((model.displayZoom * 100).rounded()))%")
++                        Slider(value: $model.displayZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
++                    }
++                }
++                Text("50%-133%. 100% = Fit. Applies at once, centred.").font(.caption).foregroundStyle(.secondary)
++                KeyRemapSettings()
++                Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
+                 Toggle("Touch controls", isOn: $controls.visible)
+                 // The named layouts (Xbox controller, custom ones) live here in a session: this
+@@ -6096,6 +6128,13 @@
+                     Label("Quit game", systemImage: "stop.circle").foregroundStyle(.red)
+                 }.tint(.red)
+                 Text("Closes the running session. Unsaved progress will be lost.").font(.caption).foregroundStyle(.secondary)
++                Button(role: .destructive) {
++                    LogStore.shared.log("[frontend] force close from Session menu; closing Madeira", level: .error)
++                    exit(0)
++                } label: {
++                    Label("Force close Madeira", systemImage: "xmark.octagon").foregroundStyle(.red)
++                }.tint(.red)
++                Text("Use this if Quit game does nothing. Closes Madeira at once; unsaved progress is lost.").font(.caption).foregroundStyle(.secondary)
+                 if model.dockGameEnded {
+                     Button {
+                         LogStore.shared.log("[frontend] closing Madeira after the Dock game ended")
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -185,11 +185,29 @@
+     mutating func cancel() { active = nil; pending.removeAll() }
+ }
+ 
++enum KeyRemap {
++    static var mapTildeToEsc: Bool {
++        UserDefaults.standard.object(forKey: "mapTildeToEsc") as? Bool ?? true
++    }
++    static var remaps: [String: String] {
++        UserDefaults.standard.dictionary(forKey: "keyRemaps") as? [String: String] ?? [:]
++    }
++    static func apply(letterVK vk: Int32) -> Int32 {
++        guard let ch = UnicodeScalar(UInt32(vk)) else { return vk }
++        if let target = remaps[String(Character(ch))], let t = target.unicodeScalars.first {
++            return Int32(t.value)
++        }
++        return vk
++    }
++}
++
+ enum HardwareKeyMap {
+     /// Windows virtual-key code for a USB HID keyboard/keypad usage (page
+     /// 0x07), or nil for a key Windows has no virtual key for. Ordered exactly
+     /// as the HID table is, so a gap is visible as a gap.
+     static func vk(forHIDUsage u: Int) -> Int32? {
++        if (u == 0x35 || u == 0x32) && KeyRemap.mapTildeToEsc { return 0x1B }
++        if (0x04...0x1D).contains(u) { return KeyRemap.apply(letterVK: Int32(0x41 + (u - 0x04))) }
+         switch u {
+         // 0x04-0x1D: a-z. HID is alphabetical, VK_A..VK_Z is 0x41..0x5A.
+         case 0x04...0x1D: return Int32(0x41 + (u - 0x04))
+@@ -207,10 +225,10 @@
+         case 0x2F: return 0xDB                       // VK_OEM_4       [
+         case 0x30: return 0xDD                       // VK_OEM_6       ]
+         case 0x31: return 0xDC                       // VK_OEM_5       backslash
+-        case 0x32: return 0x1B                       // VK_ESCAPE (ISO ~ key, same top-left position)
++        case 0x32: return 0xDC                       // non-US # / ~ (ISO): same VK
+         case 0x33: return 0xBA                       // VK_OEM_1       ;
+         case 0x34: return 0xDE                       // VK_OEM_7       '
+-        case 0x35: return 0x1B                       // VK_ESCAPE (Magic Keyboard top-left, no ESC key)
++        case 0x35: return 0xC0                       // VK_OEM_3       `
+         case 0x36: return 0xBC                       // VK_OEM_COMMA   ,
+         case 0x37: return 0xBE                       // VK_OEM_PERIOD  .
+         case 0x38: return 0xBF                       // VK_OEM_2       /
