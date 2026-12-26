@@ -1,0 +1,87 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index da9621f..8cebacf 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -142,6 +142,9 @@ final class MetalBackedView: UIView {
+         // Swallow iOS's Esc-as-cancel/dismiss (it exited the game screen):
+         // the Esc itself reaches the game through GCKeyboard's original
+         // path as VK_ESCAPE, so it only exits the in-game screen.
++        // Only in a running game with the menu closed: in the menu or
++        // library, Esc keeps its system job (dismiss/close).
++        guard LibraryModel.shared.current != nil, !LibraryModel.shared.menu else { return [command] }
+         let escape = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(escapeKey(_:)))
+         escape.wantsPriorityOverSystemBehavior = true
+         return [command, escape]
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 72bb6f6..abbccf7 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -826,6 +826,7 @@ final class HardwareInput: ObservableObject {
+     /// Independent counter for key-arrival logging: tickKeys is reset by
+     /// the 1s ticker, so it cannot bound a "first N keys" trace.
+     private var keyLogCount = 0
++    private var keyLogSession: UUID?
+     private var focusPollCount = 0
+     private var pasteText = PasteQueue()
+     private var pasteTimer: Timer?
+@@ -1073,6 +1074,20 @@ final class HardwareInput: ObservableObject {
+         let mouse = base && (!Self.focusEnabled || pointerLocked || over || !gameButtons.isEmpty)
+         baseFocused = base
+         updateButtonPolling(active: Self.mouseRoutingEnabled && appActive && mouseConnected)
++        // Hold first responder on the game view while a hardware keyboard
++        // is attached and the game has focus: that is what makes the Esc
++        // UIKeyCommand (ContentView) win over iOS's cancel/dismiss, so Esc
++        // only exits the in-game screen. Done here (0.25s poll) rather
++        // than in attachKeyboard, whose 5s re-wire left a window after
++        // entering a game or closing the menu where Esc still exited the
++        // game screen. Never steal from the on-screen keyboard or a text
++        // field: `keyboard` already excludes typingElsewhere().
++        if keyboard, keyboardConnected, LibraryModel.shared.current != nil,
++           LibraryKeyboard.input?.isFirstResponder != true,
++           let v = MetalBackedView.keyboardTarget, v.window != nil, !v.isFirstResponder {
++            v.becomeFirstResponder()
++            log("game view first responder (esc command armed)")
++        }
+         if keyboard != keyboardFocused {
+             keyboardFocused = keyboard
+             if !keyboard { keys.focusLost(); deferredCommands.removeAll(); cancelPaste() }
+@@ -1180,15 +1195,6 @@ final class HardwareInput: ObservableObject {
+             log("keyboard connected: \(kb.vendorName ?? "keyboard")")
+             refreshFocus("keyboard connected")
+         }
+-        // With a hardware keyboard attached iOS hides the software one, so
+-        // the game view can hold first responder: that is what makes the
+-        // Esc UIKeyCommand (ContentView) win over iOS's cancel/dismiss.
+-        if LibraryModel.shared.current != nil, !LibraryModel.shared.menu,
+-           LibraryKeyboard.input?.isFirstResponder != true,
+-           !typingElsewhere(),
+-           let v = MetalBackedView.keyboardTarget, v.window != nil, !v.isFirstResponder {
+-            v.becomeFirstResponder()
+-        }
+     }
+ 
+     private func detachKeyboard() {
+@@ -1198,6 +1204,12 @@ final class HardwareInput: ObservableObject {
+         keys.reset()
+         syncKeys()
+         keyboardConnected = GCKeyboard.coalesced?.keyboardInput != nil
++        // We grabbed first responder for the Esc command; give it back or
++        // iOS pops the software keyboard over the game once the hardware
++        // keyboard is gone (stock never held it).
++        if !keyboardConnected, let v = MetalBackedView.keyboardTarget, v.isFirstResponder {
++            v.resignFirstResponder()
++        }
+         log("keyboard disconnected (coalesced still present=\(keyboardConnected))")
+         refreshFocus("keyboard disconnected")
+     }
+@@ -1215,6 +1227,10 @@ final class HardwareInput: ObservableObject {
+         }
+         refreshFocus("key")
+         if pressed {
++            if keyLogSession != LibraryModel.shared.current {
++                keyLogSession = LibraryModel.shared.current
++                keyLogCount = 0
++            }
+             keyLogCount += 1
+             if keyLogCount <= 20 {
+                 log("key HID 0x\(String(code.rawValue, radix: 16)) vk=0x\(String(vk, radix: 16)) focused=\(keyboardFocused)")
