@@ -1,3 +1,4 @@
+workflows:
   madeira-ipa:
     name: Madeira IPA
     instance_type: mac_mini_m2
