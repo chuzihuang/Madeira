@@ -17,7 +17,7 @@ workflows:
       - name: Build IPA
         script: |
           set -e
-          cp patches/zoom.patch patches/esc.patch patches/keys.patch /tmp/
+          cp patches/zoom.patch patches/esc.patch patches/keys.patch patches/fix2.patch /tmp/
           git config fetch.recurseSubmodules false
           git config submodule.recurse false
           git remote add upstream https://github.com/willfaust/Madeira.git || true
@@ -26,6 +26,7 @@ workflows:
           git apply /tmp/zoom.patch
           git apply /tmp/esc.patch
           git apply /tmp/keys.patch
+          git apply /tmp/fix2.patch
           git diff --stat
           brew install python@3.13 cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
           export PATH="$(brew --prefix python@3.13)/libexec/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"

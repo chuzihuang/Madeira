@@ -1,0 +1,118 @@
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index 88801c8..ae706bf 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -69,12 +69,19 @@ enum GameSurfaceLayout {
+         guard guest.width > 0, guest.height > 0,
+               bounds.width > 0, bounds.height > 0 else { return bounds }
+         let z = min(max(zoom, 0.5), 1.33)
+-        let effectiveMode: DisplayMode = abs(z - 1.0) > 0.0001 ? .fit : mode
+-        if effectiveMode == .stretch { return bounds }
+-        let useDrawable = effectiveMode == .aspect && aspect.width > 0 && aspect.height > 0
++        // Zoom scales the CURRENT mode's rect (Aspect keeps the drawable
++        // shape, Fill keeps cropping, Stretch fills); it never forces Fit.
++        // At 100% this is exactly the original layout, so 1920x1080 Aspect
++        // behaves as in the official build.
++        if mode == .stretch {
++            let w = bounds.width * z, h = bounds.height * z
++            return CGRect(x: bounds.minX + (bounds.width - w) / 2,
++                          y: bounds.minY + (bounds.height - h) / 2, width: w, height: h)
++        }
++        let useDrawable = mode == .aspect && aspect.width > 0 && aspect.height > 0
+         let shape = useDrawable ? aspect : guest
+         let sx = bounds.width / shape.width, sy = bounds.height / shape.height
+-        let scale = effectiveMode == .fill ? max(sx, sy) : min(sx, sy)
++        let scale = mode == .fill ? max(sx, sy) : min(sx, sy)
+         let w = shape.width * scale * z, h = shape.height * scale * z
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 4f1e97e..29132e6 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -1184,6 +1184,14 @@ final class HardwareInput: ObservableObject {
+ 
+     private func key(_ code: GCKeyCode, _ pressed: Bool) {
+         tickKeys += 1
++        // Magic Keyboard top-left (~) as Esc: post directly, bypassing the
++        // focus/deferred-command gating that can swallow it, and log the
++        // raw HID usage so a wrong code is visible in madeira-log.
++        if (code.rawValue == 0x35 || code.rawValue == 0x32) && KeyRemap.mapTildeToEsc {
++            log("tilde-as-esc HID 0x\(String(code.rawValue, radix: 16)) pressed=\(pressed)")
++            winios_post_key(0x1B, pressed ? 1 : 0)
++            return
++        }
+         guard let vk = HardwareKeyMap.vk(forHIDUsage: code.rawValue) else {
+             // An unmapped key is a key the program did not receive; the usage
+             // number names it exactly.
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index e7eba43..be68503 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1798,6 +1798,13 @@ final class LibraryModel: ObservableObject {
+             sawProcess = true
+             if sessionMessage == "Starting…" { sessionMessage = "" }
+         } else if sawProcess && wineserver_is_running() == 0 { finish() }
++        if current != nil, quitRequested, let asked = quitRequestedAt,
++           Date().timeIntervalSince(asked) > 5, wine_process_is_running() != 0 || wineserver_is_running() != 0 {
++            fputs("[frontend] returning to library while wineserver lingers; restart needed for next game\n", stderr)
++            restartNotice = Self.restartMessage
++            finish()
++            return
++        }
+         if current != nil, !forceCloseOffered, let asked = quitRequestedAt,
+            Date().timeIntervalSince(asked) > Self.forceCloseAfter {
+             forceCloseOffered = true
+@@ -1897,6 +1904,23 @@ final class LibraryModel: ObservableObject {
+         menu = false
+         fputs("[frontend] graceful close requested\n", stderr)
+     }
++    /// Close the game and return to the library without exiting Madeira:
++    /// ask the desktop to close, then poll() finishes the session (and
++    /// forces the return after 5 s even if wineserver lingers; the next
++    /// launch then asks for an app restart, as one session per run is
++    /// already the rule).
++    func closeGameToLibrary() {
++        LibraryKeyboard.hide()
++        saveCurrentProfile()
++        LibraryFileWriter.drain()
++        UserDefaults.standard.synchronize()
++        quitRequested = true
++        quitRequestedAt = Date()
++        winios_close_desktop()
++        sessionMessage = L("Closing the game…")
++        menu = false
++        fputs("[frontend] close game to library requested\n", stderr)
++    }
+     func saveCurrentProfile() {
+         let controls = TouchControlsModel.shared
+         if let id = current, var entry = entries.first(where: { $0.id == id }) {
+@@ -6117,15 +6141,12 @@ struct LibraryHUD: View {
+                 Text("Closes the running session. Unsaved progress will be lost.").font(.caption).foregroundStyle(.secondary)
+                 if !model.forceCloseOffered && !model.dockGameEnded {
+                     Button(role: .destructive) {
+-                        LogStore.shared.log("[frontend] force close from Session menu; closing Madeira", level: .error)
+-                        model.saveCurrentProfile()
+-                        LibraryFileWriter.drain()
+-                        UserDefaults.standard.synchronize()
+-                        exit(0)
++                        LogStore.shared.log("[frontend] close game to library from Session menu", level: .error)
++                        model.closeGameToLibrary()
+                     } label: {
+-                        Label("Force close Madeira", systemImage: "xmark.octagon").foregroundStyle(.red)
++                        Label("Close game, back to library", systemImage: "xmark.octagon").foregroundStyle(.red)
+                     }.tint(.red)
+-                    Text("Use this if Quit game does nothing. Saves Madeira settings, then closes at once; unsaved game progress is lost.").font(.caption).foregroundStyle(.secondary)
++                    Text("Use this if Quit game does nothing. Closes the game and returns to the library; Madeira stays open. Unsaved game progress is lost.").font(.caption).foregroundStyle(.secondary)
+                 }
+                 if model.dockGameEnded {
+                     Button {
+@@ -6144,7 +6165,7 @@ struct LibraryHUD: View {
+                         UserDefaults.standard.synchronize()
+                         exit(0)
+                     } label: {
+-                        Label("Force close Madeira", systemImage: "xmark.octagon").foregroundStyle(.red)
++                        Label("Close game, back to library", systemImage: "xmark.octagon").foregroundStyle(.red)
+                     }.tint(.red)
+                     Text("The game did not respond to Quit game. This closes Madeira at once: unsaved progress, and settings the game changed in this session, are lost.")
+                         .font(.caption).foregroundStyle(.secondary)
