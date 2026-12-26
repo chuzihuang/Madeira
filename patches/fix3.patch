@@ -1,0 +1,97 @@
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index ae706bf..9c235c0 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -69,20 +69,18 @@ enum GameSurfaceLayout {
+         guard guest.width > 0, guest.height > 0,
+               bounds.width > 0, bounds.height > 0 else { return bounds }
+         let z = min(max(zoom, 0.5), 1.33)
+-        // Zoom scales the CURRENT mode's rect (Aspect keeps the drawable
+-        // shape, Fill keeps cropping, Stretch fills); it never forces Fit.
+-        // At 100% this is exactly the original layout, so 1920x1080 Aspect
+-        // behaves as in the official build.
+-        if mode == .stretch {
+-            let w = bounds.width * z, h = bounds.height * z
+-            return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+-                          y: bounds.minY + (bounds.height - h) / 2, width: w, height: h)
+-        }
+-        let useDrawable = mode == .aspect && aspect.width > 0 && aspect.height > 0
+-        let shape = useDrawable ? aspect : guest
+-        let sx = bounds.width / shape.width, sy = bounds.height / shape.height
+-        let scale = mode == .fill ? max(sx, sy) : min(sx, sy)
+-        let w = shape.width * scale * z, h = shape.height * scale * z
++        // Lens, not photo-shrink: at 100% the WHOLE presented frame fits
++        // centred (1664x1248 Fit as in the official build); below 100% it
++        // pulls back showing the complete frame smaller; above 100% it
++        // pushes in and crops symmetrically. Shape is the drawable (what
++        // is actually presented) when known, else the guest monitor, in
++        // every mode: Fill/Stretch cropping at <=100% hid the right edge
++        // and made buttons unreachable. Mouse/touch map through this same
++        // rect (mapPoint), so input stays aligned at every zoom.
++        _ = mode
++        let shape = (aspect.width > 0 && aspect.height > 0) ? aspect : guest
++        let scale = min(bounds.width / shape.width, bounds.height / shape.height) * z
++        let w = shape.width * scale, h = shape.height * scale
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+                       width: w, height: h)
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 29132e6..160e0a7 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -1199,6 +1199,17 @@ final class HardwareInput: ObservableObject {
+             return
+         }
+         refreshFocus("key")
++        // Magic Keyboard: only Space reached the game; other keys were
++        // swallowed by the focus gate (blocked while unfocused, and a
++        // blocked press stays blocked). During a session with the menu
++        // closed, post plain keys directly like the ~-as-Esc path.
++        // Command chords keep the original deferred/paste handling.
++        if vk != 0x5B && vk != 0x5C && deferredCommands.isEmpty,
++           LibraryModel.shared.current != nil, !LibraryModel.shared.menu {
++            if tickKeys <= 20 { log("key direct HID 0x\(String(code.rawValue, radix: 16)) vk=0x\(String(vk, radix: 16)) pressed=\(pressed) focused=\(keyboardFocused)") }
++            winios_post_key(vk, pressed ? 1 : 0)
++            return
++        }
+         let isCommand = vk == 0x5B || vk == 0x5C
+         if !pressed, deferredCommands.remove(vk) != nil,
+            keys.wanted(focused: keyboardFocused).contains(vk) {
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index e76de4e..d1931ec 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1802,13 +1802,12 @@ final class LibraryModel: ObservableObject {
+             sawProcess = true
+             if sessionMessage == "Starting…" { sessionMessage = "" }
+         } else if sawProcess && wineserver_is_running() == 0 { finish() }
+-        if current != nil, quitRequested, let asked = quitRequestedAt,
+-           Date().timeIntervalSince(asked) > 5, wine_process_is_running() != 0 || wineserver_is_running() != 0 {
+-            fputs("[frontend] returning to library while wineserver lingers; restart needed for next game\n", stderr)
+-            restartNotice = Self.restartMessage
+-            finish()
+-            return
+-        }
++        // Never fake-return to the library while the game still runs:
++        // that left sound playing and "A session is already running"
++        // blocking the next game. finish() above only fires once the
++        // process and wineserver are really gone; if they linger, the
++        // forceCloseAfter path below reopens the menu with the true
++        // kill (Close Madeira), one session per run being the design.
+         if current != nil, !forceCloseOffered, let asked = quitRequestedAt,
+            Date().timeIntervalSince(asked) > Self.forceCloseAfter {
+             forceCloseOffered = true
+@@ -1920,7 +1919,12 @@ final class LibraryModel: ObservableObject {
+         UserDefaults.standard.synchronize()
+         quitRequested = true
+         quitRequestedAt = Date()
+-        winios_close_desktop()
++        // Alt+F4 first (the game itself must exit), then close desktop.
++        winios_post_key(0x12, 1); winios_post_key(0x73, 1)
++        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
++            winios_post_key(0x73, 0); winios_post_key(0x12, 0)
++            winios_close_desktop()
++        }
+         sessionMessage = L("Closing the game…")
+         menu = false
+         fputs("[frontend] close game to library requested\n", stderr)
