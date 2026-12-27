@@ -1,0 +1,145 @@
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index 4a8685a..a556042 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -78,13 +78,9 @@ enum GameSurfaceLayout {
+         let z = min(max(zoom, 0.5), 1.33)
+         let shape = (aspect.width > 0 && aspect.height > 0) ? aspect : guest
+         let scale = min(bounds.width / shape.width, bounds.height / shape.height) * z
+-        // fix14: completeness is proportional. Pulling either slider down
+-        // shrinks width AND height by the same factor (the smaller of the
+-        // two), so edges come into view without characters distorting.
+-        let vz = min(max(verticalZoom, 0.5), 1.33)
+-        let hz = min(max(horizontalZoom, 0.5), 1.33)
+-        let completeness = min(vz, hz)
+-        let w = shape.width * scale * completeness, h = shape.height * scale * completeness
++        let vz = min(max(verticalZoom, 0.5), 1.33) // fix16: proportional - reveals top/bottom, never distorts
++        let hz = min(max(horizontalZoom, 0.5), 1.33) // horizontal completeness: width only, independent
++        let w = shape.width * scale * vz * hz, h = shape.height * scale * vz
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+                       width: w, height: h)
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 67ca328..529f8ec 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1062,25 +1062,13 @@ final class LibraryModel: ObservableObject {
+     @Published var displayZoom: Double = 0.95 {
+         didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
+     }
+-    /// Completeness (0.50-1.33), vertical slider. fix14: linked to the
+-    /// horizontal slider - moving either moves both by the same amount,
+-    /// so the picture shrinks proportionally and never distorts.
++    /// Vertical completeness (0.50-1.33): proportional, reveals top/bottom, no distortion.
+     @Published var displayVerticalZoom: Double = 1.0 {
+-        didSet {
+-            if abs(displayVerticalZoom - oldValue) > 0.0001 {
+-                if abs(displayHorizontalZoom - displayVerticalZoom) > 0.0001 { displayHorizontalZoom = displayVerticalZoom }
+-                MetalBackedView.refreshDisplayMode(reason: "vzoom")
+-            }
+-        }
++        didSet { if abs(displayVerticalZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "vzoom") } }
+     }
+-    /// Completeness, horizontal slider; linked to vertical (fix14).
++    /// Horizontal-only zoom, independent of vertical (completeness left/right).
+     @Published var displayHorizontalZoom: Double = 1.0 {
+-        didSet {
+-            if abs(displayHorizontalZoom - oldValue) > 0.0001 {
+-                if abs(displayVerticalZoom - displayHorizontalZoom) > 0.0001 { displayVerticalZoom = displayHorizontalZoom }
+-                MetalBackedView.refreshDisplayMode(reason: "hzoom")
+-            }
+-        }
++        didSet { if abs(displayHorizontalZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "hzoom") } }
+     }
+     @Published var error: String? { didSet { if error != nil { preparing = nil } } }
+     @Published var sessionMessage = ""
+@@ -1774,11 +1762,8 @@ final class LibraryModel: ObservableObject {
+         preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
+         displayMode = entry.displayMode
+         displayZoom = entry.effectiveDisplayZoom
+-        // fix14: old saves may hold unequal completeness; take the smaller
+-        // for both so the picture is complete and undistorted.
+-        let completeness = min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom)
+-        displayVerticalZoom = completeness
+-        displayHorizontalZoom = completeness
++        displayVerticalZoom = entry.effectiveDisplayVerticalZoom
++        displayHorizontalZoom = entry.effectiveDisplayHorizontalZoom
+         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
+         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+@@ -4359,48 +4344,48 @@ struct LibraryDetail: View {
+                 HStack {
+                     Text("Vertical completeness")
+                     Spacer()
+-                    Text("\(Int((min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom) * 100).rounded()))%")
++                    Text("\(Int((entry.effectiveDisplayVerticalZoom * 100).rounded()))%")
+                         .foregroundStyle(.secondary)
+                         .monospacedDigit()
+                     if abs(entry.effectiveDisplayVerticalZoom - 1.0) > 0.005 {
+-                        Button("100%") { entry.displayVerticalZoom = nil; entry.displayHorizontalZoom = nil }
++                        Button("100%") { entry.displayVerticalZoom = nil }
+                             .font(.caption)
+                             .buttonStyle(.borderless)
+                     }
+                 }
+                 Slider(
+                     value: Binding(
+-                        get: { min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom) },
+-                        set: { let v: Double? = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100; entry.displayVerticalZoom = v; entry.displayHorizontalZoom = v }
++                        get: { entry.effectiveDisplayVerticalZoom },
++                        set: { entry.displayVerticalZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
+                     ),
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
+-                Text("Linked to Horizontal: both shrink together, proportionally, no distortion. Lower it to reveal the edges.")
++                Text("Reveals top and bottom: picture shrinks proportionally, no distortion. Independent of the other sliders.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             VStack(alignment: .leading, spacing: 4) {
+                 HStack {
+                     Text("Horizontal completeness")
+                     Spacer()
+-                    Text("\(Int((min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom) * 100).rounded()))%")
++                    Text("\(Int((entry.effectiveDisplayHorizontalZoom * 100).rounded()))%")
+                         .foregroundStyle(.secondary)
+                         .monospacedDigit()
+                     if abs(entry.effectiveDisplayHorizontalZoom - 1.0) > 0.005 {
+-                        Button("100%") { entry.displayVerticalZoom = nil; entry.displayHorizontalZoom = nil }
++                        Button("100%") { entry.displayHorizontalZoom = nil }
+                             .font(.caption)
+                             .buttonStyle(.borderless)
+                     }
+                 }
+                 Slider(
+                     value: Binding(
+-                        get: { min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom) },
+-                        set: { let v: Double? = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100; entry.displayVerticalZoom = v; entry.displayHorizontalZoom = v }
++                        get: { entry.effectiveDisplayHorizontalZoom },
++                        set: { entry.displayHorizontalZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
+                     ),
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
+-                Text("Linked to Vertical: both shrink together, proportionally, no distortion. Lower it to reveal the edges.")
++                Text("Width only, centred, independent of height. Lower it to reveal left and right edges.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             // Every setting here is the Desktop's too: its programs present through
+@@ -6168,14 +6153,14 @@ struct LibraryHUD: View {
+                         Slider(value: $model.displayVerticalZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
+-                Text("Linked: width and height shrink together, proportionally, no distortion. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                Text("Lower to reveal top and bottom. Shrinks proportionally, no distortion. Applies at once.").font(.caption).foregroundStyle(.secondary)
+                 LabeledContent("Horizontal completeness") {
+                     HStack {
+                         Text("\(Int((model.displayHorizontalZoom * 100).rounded()))%")
+                         Slider(value: $model.displayHorizontalZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
+-                Text("Linked to Vertical completeness. Lower it to reveal the edges. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                Text("Width only, independent of height. Lower it to reveal left and right. Applies at once.").font(.caption).foregroundStyle(.secondary)
+                 KeyRemapSettings()
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
