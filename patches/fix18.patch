@@ -1,7 +1,9 @@
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 48f593f..c6677da 100644
 --- a/app/Madeira/ContentView.swift
 +++ b/app/Madeira/ContentView.swift
-@@ -228,4 +228,6 @@
+@@ -228,7 +228,9 @@ final class MetalBackedView: UIView {
+ 
      private func effectiveDisplayZoom() -> CGFloat {
          let library = LibraryModel.shared
 -        return library.current != nil ? CGFloat(library.displayZoom) : 0.95
@@ -9,10 +11,16 @@ diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
 +        // screen proportionally, single scale, never stretched.
 +        return library.current != nil ? CGFloat(library.displayZoom) : 1.0
      }
+ 
+     private func effectiveVerticalZoom() -> CGFloat {
 diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index 418ec3c..78c81aa 100644
 --- a/app/Madeira/GuestDisplay.swift
 +++ b/app/Madeira/GuestDisplay.swift
-@@ -202,2 +202,9 @@
+@@ -212,8 +212,15 @@ enum ResolutionChoices {
+         (944 * 656, "light"), (1280 * 720, "default"), (1920 * 1080, "≈1080p"),
+     ]
+     static let defaultBudget = 1
 -    static let widescreen = [(960, 540), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440)]
 -    static let classic = [(640, 480), (800, 600), (1024, 768), (1280, 960)]
 +    // fix18: aspect-ratio presets. Whatever resolution is picked, Zoom
@@ -24,7 +32,12 @@ diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
 +    static let threeTwo = [(960, 640), (1280, 854), (1440, 960), (1620, 1080), (1920, 1280)]
 +    static let sixteenTen = [(1280, 800), (1440, 900), (1680, 1050), (1920, 1200)]
 +    static let twentyOneNine = [(1680, 720), (1920, 810), (2560, 1080)]
-@@ -261,8 +261,5 @@
+ 
+     static func aspect(_ s: Screen) -> Double {
+         s.points.height > 0 ? Double(s.points.width / s.points.height) : 16.0 / 9
+@@ -268,13 +275,10 @@ enum ResolutionChoices {
+             own.append(Choice(w: native.w, h: native.h, label: "\(native.w)×\(native.h) · native"))
+         }
          var out = [Group(title: "This screen's shape", choices: own)]
 -        // fix13: extra sizes to try one by one for a complete picture.
 -        let presets = [(1664, 936), (1664, 1248), (1760, 990), (1440, 810), (1366, 768), (1112, 834), (904, 680)]
@@ -37,17 +50,27 @@ diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
 +        // whole screen proportionally at 100%.
 +        for (name, sizes) in [("16:9 widescreen", widescreen), ("4:3 classic", classic),
 +                              ("3:2", threeTwo), ("16:10", sixteenTen), ("21:9 ultrawide", twentyOneNine)] {
+             let (w0, h0) = sizes[0]
+             let r = Double(w0) / Double(h0) / aspect(s)
+             let note = fills(w0, h0, screen: s) ? "fills this screen" : (r > 1 ? "bars above and below" : "bars at the sides")
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 22673a7..5c36838 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
-@@ -385,4 +385,5 @@
+@@ -378,7 +378,8 @@ struct LibraryEntry: Codable, Identifiable {
+     var displayMode: DisplayMode { display.flatMap(DisplayMode.init(rawValue:)) ?? .fit }
+     static let displayZoomRange: ClosedRange<Double> = 0.5...1.33
      var effectiveDisplayZoom: Double {
 -        min(max(displayZoom ?? 0.95, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
 +        // fix18: default 100% fits the chosen aspect to the whole screen.
 +        min(max(displayZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
      }
      var effectiveDisplayVerticalZoom: Double {
-@@ -390,17 +390,7 @@
+         min(max(displayVerticalZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+@@ -387,23 +388,13 @@ struct LibraryEntry: Codable, Identifiable {
+         min(max(displayHorizontalZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+     }
+ 
 -    /// fix17: completeness as guest viewport. Horizontal scales the guest
 -    /// width, Vertical the guest height, so the game itself renders more
 -    /// or less scene on that axis; the presented rect keeps the guest's
@@ -72,32 +95,45 @@ diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
 +    /// completeness sliders no longer reshape the guest, so there is
 +    /// no second, hidden scaling and characters never distort.
 +    var effectiveResolution: String { resolution }
-@@ -1060,3 +1060,3 @@
+ 
+     var launchArguments: String {
+         if desktop == true { return "/desktop=shell,\(effectiveResolution) C:\\windows\\system32\\services.exe" }
+@@ -1077,7 +1068,7 @@ final class LibraryModel: ObservableObject {
+     }
+     /// Zoom factor (0.50-1.33; 1.00 = whole picture centred, below pulls
+     /// back, above pushes in and crops symmetrically).
 -    @Published var displayZoom: Double = 0.95 {
 +    @Published var displayZoom: Double = 1.0 {
          didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
      }
-@@ -1995,3 +1995,3 @@
+     /// Vertical completeness (0.50-1.33): proportional, reveals top/bottom, no distortion.
+@@ -2013,7 +2004,7 @@ final class LibraryModel: ObservableObject {
+             // hides that picker and leaves the stored choice alone.
+             if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") {
                  entry.display = displayMode.rawValue
 -                entry.displayZoom = abs(displayZoom - 0.95) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
 +                entry.displayZoom = abs(displayZoom - 1.0) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
                  entry.displayVerticalZoom = abs(displayVerticalZoom - 1.0) > 0.005 ? (displayVerticalZoom * 100).rounded() / 100 : nil
-@@ -2020,4 +2020,4 @@
+                 entry.displayHorizontalZoom = abs(displayHorizontalZoom - 1.0) > 0.005 ? (displayHorizontalZoom * 100).rounded() / 100 : nil
+             }
+@@ -2038,7 +2029,7 @@ final class LibraryModel: ObservableObject {
+         current = nil; activeEntry = nil; menu = false; sessionMessage = ""
+         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
          displayMode = .fit
 -        displayZoom = 0.95
 +        displayZoom = 1.0
          displayVerticalZoom = 1.0
          displayHorizontalZoom = 1.0
-@@ -4330,60 +4330,12 @@
+         LogStore.shared.setDisplayActive(true)
+@@ -4350,60 +4341,12 @@ struct LibraryDetail: View {
                  Slider(
                      value: Binding(
                          get: { entry.effectiveDisplayZoom },
 -                        set: { entry.displayZoom = abs($0 - 0.95) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
-+                        set: { entry.displayZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
-                     ),
-                     in: LibraryEntry.displayZoomRange,
-                     step: 0.01
-                 )
+-                    ),
+-                    in: LibraryEntry.displayZoomRange,
+-                    step: 0.01
+-                )
 -                Text("Default 95%. 100% = whole picture, centred, never stretched. For a 16:9 game use 1920x1080 + Zoom 95% for a sharp full picture.")
 -                    .font(.caption).foregroundStyle(.secondary)
 -            }
@@ -142,16 +178,20 @@ diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
 -                    value: Binding(
 -                        get: { entry.effectiveDisplayHorizontalZoom },
 -                        set: { entry.displayHorizontalZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
--                    ),
--                    in: LibraryEntry.displayZoomRange,
--                    step: 0.01
--                )
++                        set: { entry.displayZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
+                     ),
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
 -                Text("Guest view width: higher renders more left/right scene, no distortion. Applies next launch.")
 +                Text("100% = the chosen aspect ratio fitted to the whole screen, proportional, never stretched. Pick the ratio in Resolution (16:9 / 4:3 / 3:2 / 16:10 / 21:9); Zoom is a single scale, no double zoom.")
                      .font(.caption).foregroundStyle(.secondary)
              }
              // Every setting here is the Desktop's too: its programs present through
-@@ -6170,16 +6170,2 @@
+@@ -6164,21 +6107,7 @@ struct LibraryHUD: View {
+                         Slider(value: $model.displayZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
 -                Text("Default 95%. 100% = whole picture, centred, never stretched. Applies at once.").font(.caption).foregroundStyle(.secondary)
 -                LabeledContent("Vertical completeness") {
 -                    HStack {
@@ -169,3 +209,5 @@ diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
 -                Text("Higher = wider guest view, more left/right scene, no distortion. Restart game to apply.").font(.caption).foregroundStyle(.secondary)
 +                Text("100% = chosen aspect fitted to the whole screen, proportional, never stretched. Single scale, no double zoom. Applies at once.").font(.caption).foregroundStyle(.secondary)
                  KeyRemapSettings()
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
