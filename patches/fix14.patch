@@ -1,0 +1,193 @@
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index a556042..4a8685a 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -78,9 +78,13 @@ enum GameSurfaceLayout {
+         let z = min(max(zoom, 0.5), 1.33)
+         let shape = (aspect.width > 0 && aspect.height > 0) ? aspect : guest
+         let scale = min(bounds.width / shape.width, bounds.height / shape.height) * z
+-        let vz = min(max(verticalZoom, 0.5), 1.33) // fix10 height only; 100% undistorted
+-        let hz = min(max(horizontalZoom, 0.5), 1.33) // fix13 width only, independent of height
+-        let w = shape.width * scale * hz, h = shape.height * scale * vz
++        // fix14: completeness is proportional. Pulling either slider down
++        // shrinks width AND height by the same factor (the smaller of the
++        // two), so edges come into view without characters distorting.
++        let vz = min(max(verticalZoom, 0.5), 1.33)
++        let hz = min(max(horizontalZoom, 0.5), 1.33)
++        let completeness = min(vz, hz)
++        let w = shape.width * scale * completeness, h = shape.height * scale * completeness
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+                       width: w, height: h)
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index bba06ff..7b50f76 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -1047,6 +1047,7 @@ final class HardwareInput: ObservableObject {
+     /// Post an up for everything the program was told is held.
+     private func releaseAll(_ why: String) {
+         cancelPaste()
++        rawHeldVKs.removeAll(); lastRawPress.removeAll()   // fix14: no stuck text suppression
+         deferredCommands.removeAll()
+         let had = keysPosted.down.count + buttonsPosted.down.count
+         keys.focusLost()
+@@ -1108,7 +1109,7 @@ final class HardwareInput: ObservableObject {
+         }
+         if keyboard != keyboardFocused {
+             keyboardFocused = keyboard
+-            if !keyboard { keys.focusLost(); deferredCommands.removeAll(); cancelPaste() }
++            if !keyboard { keys.focusLost(); deferredCommands.removeAll(); cancelPaste(); rawHeldVKs.removeAll(); lastRawPress.removeAll() }   // fix14
+             syncKeys()
+             log("keyboard focus: \(keyboard ? "program" : "elsewhere") (\(why))")
+         }
+@@ -1217,6 +1218,7 @@ final class HardwareInput: ObservableObject {
+ 
+     private func detachKeyboard() {
+         cancelPaste()
++        rawHeldVKs.removeAll(); lastRawPress.removeAll()   // fix14
+         deferredCommands.removeAll()
+         // A key held while the keyboard's battery dies never sends its up.
+         keys.reset()
+@@ -1245,11 +1247,17 @@ final class HardwareInput: ObservableObject {
+             return
+         }
+         refreshFocus("key")
+-        if pressed {
++        // fix14: only dedup the text channel when the raw key actually
++        // reaches the game (keyboardFocused). fix12 recorded every raw
++        // press, so when the raw path was focus-gated off, BOTH paths were
++        // dead and even Space stopped working. Unfocused: leave the text
++        // channel (insertText) free to deliver the key, Space included.
++        if pressed, keyboardFocused {
+             rawHeldVKs.insert(vk); rawHeldVKs.insert(KeyRemap.apply(letterVK: vk))
+             lastRawPress[vk] = Date(); lastRawPress[KeyRemap.apply(letterVK: vk)] = Date()
+         } else {
+             rawHeldVKs.remove(vk); rawHeldVKs.remove(KeyRemap.apply(letterVK: vk))
++            if pressed { lastRawPress[vk] = nil; lastRawPress[KeyRemap.apply(letterVK: vk)] = nil }
+         }
+         if pressed {
+             if keyLogSession != LibraryModel.shared.current {
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 529f8ec..67ca328 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1062,13 +1062,25 @@ final class LibraryModel: ObservableObject {
+     @Published var displayZoom: Double = 0.95 {
+         didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
+     }
+-    /// Vertical-only zoom (0.50-1.33; 1.00 = undistorted height).
++    /// Completeness (0.50-1.33), vertical slider. fix14: linked to the
++    /// horizontal slider - moving either moves both by the same amount,
++    /// so the picture shrinks proportionally and never distorts.
+     @Published var displayVerticalZoom: Double = 1.0 {
+-        didSet { if abs(displayVerticalZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "vzoom") } }
++        didSet {
++            if abs(displayVerticalZoom - oldValue) > 0.0001 {
++                if abs(displayHorizontalZoom - displayVerticalZoom) > 0.0001 { displayHorizontalZoom = displayVerticalZoom }
++                MetalBackedView.refreshDisplayMode(reason: "vzoom")
++            }
++        }
+     }
+-    /// Horizontal-only zoom, independent of vertical (completeness left/right).
++    /// Completeness, horizontal slider; linked to vertical (fix14).
+     @Published var displayHorizontalZoom: Double = 1.0 {
+-        didSet { if abs(displayHorizontalZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "hzoom") } }
++        didSet {
++            if abs(displayHorizontalZoom - oldValue) > 0.0001 {
++                if abs(displayVerticalZoom - displayHorizontalZoom) > 0.0001 { displayVerticalZoom = displayHorizontalZoom }
++                MetalBackedView.refreshDisplayMode(reason: "hzoom")
++            }
++        }
+     }
+     @Published var error: String? { didSet { if error != nil { preparing = nil } } }
+     @Published var sessionMessage = ""
+@@ -1762,8 +1774,11 @@ final class LibraryModel: ObservableObject {
+         preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
+         displayMode = entry.displayMode
+         displayZoom = entry.effectiveDisplayZoom
+-        displayVerticalZoom = entry.effectiveDisplayVerticalZoom
+-        displayHorizontalZoom = entry.effectiveDisplayHorizontalZoom
++        // fix14: old saves may hold unequal completeness; take the smaller
++        // for both so the picture is complete and undistorted.
++        let completeness = min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom)
++        displayVerticalZoom = completeness
++        displayHorizontalZoom = completeness
+         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
+         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+@@ -4344,48 +4359,48 @@ struct LibraryDetail: View {
+                 HStack {
+                     Text("Vertical completeness")
+                     Spacer()
+-                    Text("\(Int((entry.effectiveDisplayVerticalZoom * 100).rounded()))%")
++                    Text("\(Int((min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom) * 100).rounded()))%")
+                         .foregroundStyle(.secondary)
+                         .monospacedDigit()
+                     if abs(entry.effectiveDisplayVerticalZoom - 1.0) > 0.005 {
+-                        Button("100%") { entry.displayVerticalZoom = nil }
++                        Button("100%") { entry.displayVerticalZoom = nil; entry.displayHorizontalZoom = nil }
+                             .font(.caption)
+                             .buttonStyle(.borderless)
+                     }
+                 }
+                 Slider(
+                     value: Binding(
+-                        get: { entry.effectiveDisplayVerticalZoom },
+-                        set: { entry.displayVerticalZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
++                        get: { min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom) },
++                        set: { let v: Double? = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100; entry.displayVerticalZoom = v; entry.displayHorizontalZoom = v }
+                     ),
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
+-                Text("Height only, centred, independent of width. Lower it to reveal top and bottom edges.")
++                Text("Linked to Horizontal: both shrink together, proportionally, no distortion. Lower it to reveal the edges.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             VStack(alignment: .leading, spacing: 4) {
+                 HStack {
+                     Text("Horizontal completeness")
+                     Spacer()
+-                    Text("\(Int((entry.effectiveDisplayHorizontalZoom * 100).rounded()))%")
++                    Text("\(Int((min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom) * 100).rounded()))%")
+                         .foregroundStyle(.secondary)
+                         .monospacedDigit()
+                     if abs(entry.effectiveDisplayHorizontalZoom - 1.0) > 0.005 {
+-                        Button("100%") { entry.displayHorizontalZoom = nil }
++                        Button("100%") { entry.displayVerticalZoom = nil; entry.displayHorizontalZoom = nil }
+                             .font(.caption)
+                             .buttonStyle(.borderless)
+                     }
+                 }
+                 Slider(
+                     value: Binding(
+-                        get: { entry.effectiveDisplayHorizontalZoom },
+-                        set: { entry.displayHorizontalZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
++                        get: { min(entry.effectiveDisplayVerticalZoom, entry.effectiveDisplayHorizontalZoom) },
++                        set: { let v: Double? = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100; entry.displayVerticalZoom = v; entry.displayHorizontalZoom = v }
+                     ),
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
+-                Text("Width only, centred, independent of height. Lower it to reveal left and right edges.")
++                Text("Linked to Vertical: both shrink together, proportionally, no distortion. Lower it to reveal the edges.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             // Every setting here is the Desktop's too: its programs present through
+@@ -6153,14 +6168,14 @@ struct LibraryHUD: View {
+                         Slider(value: $model.displayVerticalZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
+-                Text("Height only. Lower it to reveal top and bottom. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                Text("Linked: width and height shrink together, proportionally, no distortion. Applies at once.").font(.caption).foregroundStyle(.secondary)
+                 LabeledContent("Horizontal completeness") {
+                     HStack {
+                         Text("\(Int((model.displayHorizontalZoom * 100).rounded()))%")
+                         Slider(value: $model.displayHorizontalZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
+-                Text("Width only, independent of height. Lower it to reveal left and right. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                Text("Linked to Vertical completeness. Lower it to reveal the edges. Applies at once.").font(.caption).foregroundStyle(.secondary)
+                 KeyRemapSettings()
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
