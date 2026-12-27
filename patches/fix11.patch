@@ -1,0 +1,92 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -1185,13 +1185,20 @@ extension MetalBackedView: UIKeyInput {
+-        if HardwareInput.shared.handlesTyping { return }
++        // fix11: never disable the text channel globally. One raw key
++        // (e.g. space) used to switch insertText off for every other key;
++        // dedup is per-key in HardwareInput.shouldSuppressText instead.
+         HardwareInput.shared.cancelPaste()
+         for ch in text {
+             // fix8: Magic Keyboard may deliver text without raw GCKeyboard
+             // events; top-left key arrives as ` / ~ and must act as Esc.
+             if (ch == "`" || ch == "~"), KeyRemap.mapTildeToEsc {
++                if HardwareInput.shared.shouldSuppressText(vk: 0x1B) { continue }
+                 winios_post_key(0x1B, 1); winios_post_key(0x1B, 0); continue
+             }
+             guard let (rawVK, shift) = MetalBackedView.vkForChar(ch) else { continue }
+             let vk = KeyRemap.apply(letterVK: rawVK)
++            if HardwareInput.shared.shouldSuppressText(vk: vk) { continue }
+             if shift { winios_post_key(0x10, 1) }   // VK_SHIFT down
+             winios_post_key(vk, 1)
+             winios_post_key(vk, 0)
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -828,6 +828,18 @@ final class HardwareInput: ObservableObject {
+     private(set) var rawKeysSeen = 0
++    // fix11 per-key dedup between the raw GCKeyboard channel and the
++    // insertText channel: remember the last raw press per VK; a text
++    // event for the same VK within 0.35 s is the same physical key.
++    private var lastRawPress: [Int32: Date] = [:]
++    func shouldSuppressText(vk: Int32) -> Bool {
++        guard let at = lastRawPress[vk] else { return false }
++        return Date().timeIntervalSince(at) < 0.35
++    }
+     private var pasteText = PasteQueue()
+@@ -1212,6 +1224,9 @@ final class HardwareInput: ObservableObject {
+         }
+         refreshFocus("key")
++        if pressed {
++            lastRawPress[KeyRemap.apply(letterVK: vk)] = Date()
++            lastRawPress[vk] = Date()
++        }
+         if pressed {
+             keyLogCount += 1
+             if keyLogCount <= 20 {
+diff --git a/app/Madeira/LibraryModel.swift b/app/Madeira/LibraryModel.swift
+--- a/app/Madeira/LibraryModel.swift
++++ b/app/Madeira/LibraryModel.swift
+@@ -1932,19 +1932,34 @@ final class LibraryModel: ObservableObject {
+             winios_post_key(0x73, 0); winios_post_key(0x12, 0)
+             winios_close_desktop()
+         }
+-        // fix10 escalation: still running after 6 s -> Alt+F4 + close
+-        // desktop again. Never fake-return; poll()/finish() returns to
+-        // the library only once process and wineserver are gone, else
+-        // the menu offers Close Madeira (saves, then exits the app).
++        // fix11 escalation: no Wine kill interface exists in Swift
++        // (only wine_process_is_running / wineserver_is_running /
++        // winios_close_desktop), so escalate the close request itself:
++        // 3 s Enter (confirm an exit dialog), 6 s Alt+F4 + close desktop
++        // again + Enter, 12 s save and close Madeira (the only true
++        // kill). Never fake-return before that.
++        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
++            guard let self, self.current != nil, self.quitRequested,
++                  wine_process_is_running() != 0 else { return }
++            winios_post_key(0x0D, 1); winios_post_key(0x0D, 0)
++        }
+         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+             guard let self, self.current != nil, self.quitRequested,
+                   wine_process_is_running() != 0 || wineserver_is_running() != 0 else { return }
+             winios_post_key(0x12, 1); winios_post_key(0x73, 1)
+             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                 winios_post_key(0x73, 0); winios_post_key(0x12, 0)
+                 winios_close_desktop()
++                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
++                    winios_post_key(0x0D, 1); winios_post_key(0x0D, 0)
++                }
+             }
+         }
++        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
++            guard let self, self.current != nil, self.quitRequested,
++                  wine_process_is_running() != 0 || wineserver_is_running() != 0 else { return }
++            LogStore.shared.log("[frontend] close game timed out; closing Madeira", level: .error)
++            self.saveCurrentProfile()
++            LibraryFileWriter.drain()
++            UserDefaults.standard.synchronize()
++            exit(0)
++        }
+         sessionMessage = L("Closing the game…")
+         menu = false
+         fputs("[frontend] close game to library requested\n", stderr)
