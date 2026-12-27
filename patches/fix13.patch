@@ -1,0 +1,236 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 1e5d62d..48f593f 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -236,6 +236,11 @@ final class MetalBackedView: UIView {
+         return library.current != nil ? CGFloat(library.displayVerticalZoom) : 1.0
+     }
+ 
++    private func effectiveHorizontalZoom() -> CGFloat {
++        let library = LibraryModel.shared
++        return library.current != nil ? CGFloat(library.displayHorizontalZoom) : 1.0
++    }
++
+     /// The presented drawable's size, or `.zero` until this session has
+     /// presented into it (before that it is the 800x600 seed or the last
+     /// session's size, and Aspect would letterbox against the wrong shape).
+@@ -257,7 +262,8 @@ final class MetalBackedView: UIView {
+         let r = GameSurfaceLayout.rect(guest: guestSize(), aspect: drawableAspect(),
+                                        bounds: bounds, mode: effectiveDisplayMode(),
+                                        zoom: effectiveDisplayZoom(),
+-                                       verticalZoom: effectiveVerticalZoom())
++                                       verticalZoom: effectiveVerticalZoom(),
++                                       horizontalZoom: effectiveHorizontalZoom())
+         return CGRect(x: r.minX, y: r.minY, width: max(r.width, 1), height: max(r.height, 1))
+     }
+ 
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index 1a17bbc..a556042 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -65,7 +65,7 @@ enum GameSurfaceLayout {
+     ///   game whose back buffer is 4:3 on a 16:9 monitor is stretched by the
+     ///   layer in every other mode; here it is scaled uniformly. Falls back to
+     ///   the guest shape until a drawable size is known (`aspect == .zero`).
+-    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0) -> CGRect {
++    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0, horizontalZoom: CGFloat = 1.0) -> CGRect {
+         guard guest.width > 0, guest.height > 0,
+               bounds.width > 0, bounds.height > 0 else { return bounds }
+         // fix9: uniform scale only. The whole presented frame (drawable
+@@ -79,7 +79,8 @@ enum GameSurfaceLayout {
+         let shape = (aspect.width > 0 && aspect.height > 0) ? aspect : guest
+         let scale = min(bounds.width / shape.width, bounds.height / shape.height) * z
+         let vz = min(max(verticalZoom, 0.5), 1.33) // fix10 height only; 100% undistorted
+-        let w = shape.width * scale, h = shape.height * scale * vz
++        let hz = min(max(horizontalZoom, 0.5), 1.33) // fix13 width only, independent of height
++        let w = shape.width * scale * hz, h = shape.height * scale * vz
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+                       width: w, height: h)
+@@ -88,8 +89,8 @@ enum GameSurfaceLayout {
+     /// A point in `bounds`'s coordinate space (a touch) in guest pixels for
+     /// `mode`, clamped to the guest surface; a touch in Fill's cropped margin
+     /// clamps to the nearest edge.
+-    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0) -> CGPoint {
+-        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode, zoom: zoom, verticalZoom: verticalZoom)
++    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0, horizontalZoom: CGFloat = 1.0) -> CGPoint {
++        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode, zoom: zoom, verticalZoom: verticalZoom, horizontalZoom: horizontalZoom)
+         guard r.width > 0, r.height > 0 else { return .zero }
+         let x = (point.x - r.minX) * guest.width / r.width
+         let y = (point.y - r.minY) * guest.height / r.height
+@@ -261,6 +262,12 @@ enum ResolutionChoices {
+             own.append(Choice(w: native.w, h: native.h, label: "\(native.w)×\(native.h) · native"))
+         }
+         var out = [Group(title: "This screen's shape", choices: own)]
++        // fix13: extra sizes to try one by one for a complete picture.
++        let presets = [(1664, 936), (1664, 1248), (1760, 990), (1440, 810), (1366, 768), (1112, 834), (904, 680)]
++            .filter { size in !own.contains(where: { $0.w == size.0 && $0.h == size.1 }) }
++        if !presets.isEmpty {
++            out.append(Group(title: "Try for complete picture", choices: presets.map { Choice(w: $0.0, h: $0.1, label: "\($0.0)×\($0.1)") }))
++        }
+         for (name, sizes) in [("16:9 widescreen", widescreen), ("4:3 classic", classic)] {
+             let (w0, h0) = sizes[0]
+             let r = Double(w0) / Double(h0) / aspect(s)
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 546a36d..529f8ec 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -199,6 +199,8 @@ struct LibraryEntry: Codable, Identifiable {
+     var displayZoom: Double?
+     /// Per-game vertical-only zoom (0.50-1.33; nil = 1.00, undistorted).
+     var displayVerticalZoom: Double?
++    /// Per-game horizontal-only zoom (0.50-1.33; nil = 1.00). Independent of vertical.
++    var displayHorizontalZoom: Double?
+     /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
+     var fpsMode = 1
+     /// FEX's X87ReducedPrecision for this game: true exports 1 (reduced, fast).
+@@ -381,6 +383,9 @@ struct LibraryEntry: Codable, Identifiable {
+     var effectiveDisplayVerticalZoom: Double {
+         min(max(displayVerticalZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+     }
++    var effectiveDisplayHorizontalZoom: Double {
++        min(max(displayHorizontalZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
++    }
+ 
+     var launchArguments: String {
+         if desktop == true { return "/desktop=shell,\(resolution) C:\\windows\\system32\\services.exe" }
+@@ -515,6 +520,19 @@ struct LibraryEntry: Codable, Identifiable {
+         var extra = programArguments.trimmingCharacters(in: .whitespaces)
+         var batch = isBatch
+         if servicesScript != nil { path = servicesScriptPath; extra = ""; batch = true }
++        // fix13: Unity window must match the guest monitor or edges are cut
++        // inside the frame (1920x1080 cropped, 960x540 complete).
++        if !batch, servicesScript == nil, !extra.contains("-screen-width"),
++           let exeURL = Self.hostURL(ofWindowsPath: path) {
++            let folder = exeURL.deletingLastPathComponent()
++            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
++            let isUnity = names.contains("UnityPlayer.dll") || names.contains { $0.hasSuffix("_Data") }
++            let parts = resolution.lowercased().split(separator: "x").compactMap { Int($0) }
++            if isUnity, parts.count == 2 {
++                let unity = "-screen-width \(parts[0]) -screen-height \(parts[1]) -screen-fullscreen 0"
++                extra = extra.isEmpty ? unity : extra + " " + unity
++            }
++        }
+         func withExtra(_ s: String) -> String { extra.isEmpty ? s : s + " " + extra }
+         let parent = batch ? nil : parent
+         if runsInDesktop {
+@@ -523,7 +541,7 @@ struct LibraryEntry: Codable, Identifiable {
+         }
+         if batch { return ("C:\\windows\\system32\\cmd.exe", withExtra("/c \(quoted(path))")) }
+         if let parent { return (parent, withExtra(quoted(path))) }
+-        return (path, programArguments)   // upstream's direct launch, arguments verbatim
++        return (path, extra)   // direct launch; extra may carry fix13 Unity size
+     }
+     /// ml2320: an Epic game's x64 program starts as the child of a process with the Epic client's
+     /// name (build/epic-parent), as it does under the Epic client on Windows. A publisher's launcher
+@@ -907,6 +925,10 @@ struct LibraryEntry: Codable, Identifiable {
+         // Every session's virtual monitor takes this entry's Resolution
+         // (MADEIRA_SCREEN_W/H, source "knob"); for the Desktop entry it is the
+         // same size as its /desktop= argument.
++        // fix13: force the game window client to the chosen resolution at 0,0
++        // for direct launches (desktop sessions keep their own desktop).
++        if desktop == true || runsInDesktop { unsetenv("MADEIRA_DIRECT_WINDOW_SIZE") }
++        else if MadeiraConfig.get("env.MADEIRA_DIRECT_WINDOW_SIZE") == nil { setenv("MADEIRA_DIRECT_WINDOW_SIZE", "1", 1) }
+         GuestDisplay.configureSessionDefault(view: CGSize(width: 1280, height: 720), knob: resolution)
+     }
+ }
+@@ -1044,6 +1066,10 @@ final class LibraryModel: ObservableObject {
+     @Published var displayVerticalZoom: Double = 1.0 {
+         didSet { if abs(displayVerticalZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "vzoom") } }
+     }
++    /// Horizontal-only zoom, independent of vertical (completeness left/right).
++    @Published var displayHorizontalZoom: Double = 1.0 {
++        didSet { if abs(displayHorizontalZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "hzoom") } }
++    }
+     @Published var error: String? { didSet { if error != nil { preparing = nil } } }
+     @Published var sessionMessage = ""
+     private var smallPoolNoted = false
+@@ -1737,6 +1763,7 @@ final class LibraryModel: ObservableObject {
+         displayMode = entry.displayMode
+         displayZoom = entry.effectiveDisplayZoom
+         displayVerticalZoom = entry.effectiveDisplayVerticalZoom
++        displayHorizontalZoom = entry.effectiveDisplayHorizontalZoom
+         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
+         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+@@ -1970,6 +1997,7 @@ final class LibraryModel: ObservableObject {
+                 entry.display = displayMode.rawValue
+                 entry.displayZoom = abs(displayZoom - 0.95) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
+                 entry.displayVerticalZoom = abs(displayVerticalZoom - 1.0) > 0.005 ? (displayVerticalZoom * 100).rounded() / 100 : nil
++                entry.displayHorizontalZoom = abs(displayHorizontalZoom - 1.0) > 0.005 ? (displayHorizontalZoom * 100).rounded() / 100 : nil
+             }
+             save(entry)
+         }
+@@ -1994,6 +2022,7 @@ final class LibraryModel: ObservableObject {
+         displayMode = .fit
+         displayZoom = 0.95
+         displayVerticalZoom = 1.0
++        displayHorizontalZoom = 1.0
+         LogStore.shared.setDisplayActive(true)
+         launching = false; launchLogs = false; LibraryKeyboard.hide()
+         DockStartScreen.shared.finish()
+@@ -4313,7 +4342,7 @@ struct LibraryDetail: View {
+             }
+             VStack(alignment: .leading, spacing: 4) {
+                 HStack {
+-                    Text("Vertical zoom")
++                    Text("Vertical completeness")
+                     Spacer()
+                     Text("\(Int((entry.effectiveDisplayVerticalZoom * 100).rounded()))%")
+                         .foregroundStyle(.secondary)
+@@ -4332,7 +4361,31 @@ struct LibraryDetail: View {
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
+-                Text("Height only, centred. 100% = normal proportions.")
++                Text("Height only, centred, independent of width. Lower it to reveal top and bottom edges.")
++                    .font(.caption).foregroundStyle(.secondary)
++            }
++            VStack(alignment: .leading, spacing: 4) {
++                HStack {
++                    Text("Horizontal completeness")
++                    Spacer()
++                    Text("\(Int((entry.effectiveDisplayHorizontalZoom * 100).rounded()))%")
++                        .foregroundStyle(.secondary)
++                        .monospacedDigit()
++                    if abs(entry.effectiveDisplayHorizontalZoom - 1.0) > 0.005 {
++                        Button("100%") { entry.displayHorizontalZoom = nil }
++                            .font(.caption)
++                            .buttonStyle(.borderless)
++                    }
++                }
++                Slider(
++                    value: Binding(
++                        get: { entry.effectiveDisplayHorizontalZoom },
++                        set: { entry.displayHorizontalZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
++                    ),
++                    in: LibraryEntry.displayZoomRange,
++                    step: 0.01
++                )
++                Text("Width only, centred, independent of height. Lower it to reveal left and right edges.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             // Every setting here is the Desktop's too: its programs present through
+@@ -6094,13 +6147,20 @@ struct LibraryHUD: View {
+                     }
+                 }
+                 Text("Default 95%. 100% = whole picture, centred, never stretched. Applies at once.").font(.caption).foregroundStyle(.secondary)
+-                LabeledContent("Vertical zoom") {
++                LabeledContent("Vertical completeness") {
+                     HStack {
+                         Text("\(Int((model.displayVerticalZoom * 100).rounded()))%")
+                         Slider(value: $model.displayVerticalZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
+-                Text("Height only, centred. 100% = normal proportions. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                Text("Height only. Lower it to reveal top and bottom. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                LabeledContent("Horizontal completeness") {
++                    HStack {
++                        Text("\(Int((model.displayHorizontalZoom * 100).rounded()))%")
++                        Slider(value: $model.displayHorizontalZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
++                    }
++                }
++                Text("Width only, independent of height. Lower it to reveal left and right. Applies at once.").font(.caption).foregroundStyle(.secondary)
+                 KeyRemapSettings()
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
