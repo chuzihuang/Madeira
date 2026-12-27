@@ -1,0 +1,239 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 3d99fcf..2474a32 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -231,6 +231,11 @@ final class MetalBackedView: UIView {
+         return library.current != nil ? CGFloat(library.displayZoom) : 0.95
+     }
+ 
++    private func effectiveVerticalZoom() -> CGFloat {
++        let library = LibraryModel.shared
++        return library.current != nil ? CGFloat(library.displayVerticalZoom) : 1.0
++    }
++
+     /// The presented drawable's size, or `.zero` until this session has
+     /// presented into it (before that it is the 800x600 seed or the last
+     /// session's size, and Aspect would letterbox against the wrong shape).
+@@ -251,7 +256,8 @@ final class MetalBackedView: UIView {
+     private func gameRect() -> CGRect {
+         let r = GameSurfaceLayout.rect(guest: guestSize(), aspect: drawableAspect(),
+                                        bounds: bounds, mode: effectiveDisplayMode(),
+-                                       zoom: effectiveDisplayZoom())
++                                       zoom: effectiveDisplayZoom(),
++                                       verticalZoom: effectiveVerticalZoom())
+         return CGRect(x: r.minX, y: r.minY, width: max(r.width, 1), height: max(r.height, 1))
+     }
+ 
+@@ -268,10 +274,10 @@ final class MetalBackedView: UIView {
+         // The desktop compositor lays the guest display out in the same rect,
+         // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
+         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
+-        let guest = guestSize(), mode = effectiveDisplayMode(), zoom = effectiveDisplayZoom()
++        let guest = guestSize(), mode = effectiveDisplayMode(), zoom = effectiveDisplayZoom(), vzoom = effectiveVerticalZoom()
+         let drawable = drawableAspect()
+-        let line = String(format: "mode=%@ zoom=%.2f guest=%.0fx%.0f drawable=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
+-                          mode.rawValue, zoom, guest.width, guest.height, drawable.width, drawable.height, bounds.width, bounds.height,
++        let line = String(format: "mode=%@ zoom=%.2f vzoom=%.2f guest=%.0fx%.0f drawable=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
++                          mode.rawValue, zoom, vzoom, guest.width, guest.height, drawable.width, drawable.height, bounds.width, bounds.height,
+                           r.minX, r.minY, r.width, r.height)
+         if line != Self.lastApplied {
+             Self.lastApplied = line
+diff --git a/app/Madeira/FPSOverlay.swift b/app/Madeira/FPSOverlay.swift
+index d373907..9a7f371 100644
+--- a/app/Madeira/FPSOverlay.swift
++++ b/app/Madeira/FPSOverlay.swift
+@@ -32,7 +32,7 @@ final class ProMotionIntent {
+     static var panelMaxFPS: Int { UIScreen.main.maximumFramesPerSecond }
+ 
+     /// The opt-in above; read when a session's pacing is applied.
+-    static var holdMaximum: Bool { MadeiraConfig.flag("MADEIRA_PROMOTE", fallback: panelMaxFPS > 60) } // perf patch: default on for 120Hz panels (M2 iPad Pro); Settings toggle writes explicit 0 to opt out
++    static var holdMaximum: Bool { MadeiraConfig.flag("MADEIRA_PROMOTE", fallback: false) } // fix10: 60Hz default (cooler); Settings toggle opts into 120Hz
+ 
+     /// ml2020: hold the panel at 60 Hz under the 60 and 30 caps too. Without any
+     /// display link a ProMotion iPhone lets the panel idle once nothing drives
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index e66cdc6..1a17bbc 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -65,7 +65,7 @@ enum GameSurfaceLayout {
+     ///   game whose back buffer is 4:3 on a 16:9 monitor is stretched by the
+     ///   layer in every other mode; here it is scaled uniformly. Falls back to
+     ///   the guest shape until a drawable size is known (`aspect == .zero`).
+-    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0) -> CGRect {
++    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0) -> CGRect {
+         guard guest.width > 0, guest.height > 0,
+               bounds.width > 0, bounds.height > 0 else { return bounds }
+         // fix9: uniform scale only. The whole presented frame (drawable
+@@ -78,7 +78,8 @@ enum GameSurfaceLayout {
+         let z = min(max(zoom, 0.5), 1.33)
+         let shape = (aspect.width > 0 && aspect.height > 0) ? aspect : guest
+         let scale = min(bounds.width / shape.width, bounds.height / shape.height) * z
+-        let w = shape.width * scale, h = shape.height * scale
++        let vz = min(max(verticalZoom, 0.5), 1.33) // fix10 height only; 100% undistorted
++        let w = shape.width * scale, h = shape.height * scale * vz
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+                       width: w, height: h)
+@@ -87,8 +88,8 @@ enum GameSurfaceLayout {
+     /// A point in `bounds`'s coordinate space (a touch) in guest pixels for
+     /// `mode`, clamped to the guest surface; a touch in Fill's cropped margin
+     /// clamps to the nearest edge.
+-    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0) -> CGPoint {
+-        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode, zoom: zoom)
++    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0) -> CGPoint {
++        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode, zoom: zoom, verticalZoom: verticalZoom)
+         guard r.width > 0, r.height > 0 else { return .zero }
+         let x = (point.x - r.minX) * guest.width / r.width
+         let y = (point.y - r.minY) * guest.height / r.height
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 943a800..a7aa5f9 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -197,6 +197,8 @@ struct LibraryEntry: Codable, Identifiable {
+     var display: String?
+     /// Per-game Fit-based zoom factor (0.50-1.33; 1.00 = Fit; nil = 1.00).
+     var displayZoom: Double?
++    /// Per-game vertical-only zoom (0.50-1.33; nil = 1.00, undistorted).
++    var displayVerticalZoom: Double?
+     /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
+     var fpsMode = 1
+     /// FEX's X87ReducedPrecision for this game: true exports 1 (reduced, fast).
+@@ -376,6 +378,9 @@ struct LibraryEntry: Codable, Identifiable {
+     var effectiveDisplayZoom: Double {
+         min(max(displayZoom ?? 0.95, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+     }
++    var effectiveDisplayVerticalZoom: Double {
++        min(max(displayVerticalZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
++    }
+ 
+     var launchArguments: String {
+         if desktop == true { return "/desktop=shell,\(resolution) C:\\windows\\system32\\services.exe" }
+@@ -786,10 +791,6 @@ struct LibraryEntry: Codable, Identifiable {
+ 
+     /// Runs on the launch worker, before the JIT pool is taken.
+     func applyEnvironment() {
+-        // perf patch: Eco mode (low-priority game threads) is off unless
+-        // madeira.cfg explicitly enables it; a leftover in-game Eco toggle
+-        // from a previous session must not slow scene transitions.
+-        if !MadeiraConfig.bool("eco", default: false) { madeira_set_eco(0) }
+         configureLaunch()
+         // MADEIRA_ARGS now holds an Epic game's sign-in code; nothing else needs it.
+         Self.setTransientArguments(nil, for: id)
+@@ -1039,6 +1040,10 @@ final class LibraryModel: ObservableObject {
+     @Published var displayZoom: Double = 0.95 {
+         didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
+     }
++    /// Vertical-only zoom (0.50-1.33; 1.00 = undistorted height).
++    @Published var displayVerticalZoom: Double = 1.0 {
++        didSet { if abs(displayVerticalZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "vzoom") } }
++    }
+     @Published var error: String? { didSet { if error != nil { preparing = nil } } }
+     @Published var sessionMessage = ""
+     private var smallPoolNoted = false
+@@ -1731,6 +1736,7 @@ final class LibraryModel: ObservableObject {
+         preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
+         displayMode = entry.displayMode
+         displayZoom = entry.effectiveDisplayZoom
++        displayVerticalZoom = entry.effectiveDisplayVerticalZoom
+         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
+         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+@@ -1926,6 +1932,19 @@ final class LibraryModel: ObservableObject {
+             winios_post_key(0x73, 0); winios_post_key(0x12, 0)
+             winios_close_desktop()
+         }
++        // fix10 escalation: still running after 6 s -> Alt+F4 + close
++        // desktop again. Never fake-return; poll()/finish() returns to
++        // the library only once process and wineserver are gone, else
++        // the menu offers Close Madeira (saves, then exits the app).
++        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
++            guard let self, self.current != nil, self.quitRequested,
++                  wine_process_is_running() != 0 || wineserver_is_running() != 0 else { return }
++            winios_post_key(0x12, 1); winios_post_key(0x73, 1)
++            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
++                winios_post_key(0x73, 0); winios_post_key(0x12, 0)
++                winios_close_desktop()
++            }
++        }
+         sessionMessage = L("Closing the game…")
+         menu = false
+         fputs("[frontend] close game to library requested\n", stderr)
+@@ -1949,6 +1968,7 @@ final class LibraryModel: ObservableObject {
+             if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") {
+                 entry.display = displayMode.rawValue
+                 entry.displayZoom = abs(displayZoom - 0.95) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
++                entry.displayVerticalZoom = abs(displayVerticalZoom - 1.0) > 0.005 ? (displayVerticalZoom * 100).rounded() / 100 : nil
+             }
+             save(entry)
+         }
+@@ -1972,6 +1992,7 @@ final class LibraryModel: ObservableObject {
+         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
+         displayMode = .fit
+         displayZoom = 0.95
++        displayVerticalZoom = 1.0
+         LogStore.shared.setDisplayActive(true)
+         launching = false; launchLogs = false; LibraryKeyboard.hide()
+         DockStartScreen.shared.finish()
+@@ -4289,6 +4310,30 @@ struct LibraryDetail: View {
+                 Text("Default 95%. 100% = whole picture, centred, never stretched. For a 16:9 game use 1920x1080 + Zoom 95% for a sharp full picture.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
++            VStack(alignment: .leading, spacing: 4) {
++                HStack {
++                    Text("Vertical zoom")
++                    Spacer()
++                    Text("\(Int((entry.effectiveDisplayVerticalZoom * 100).rounded()))%")
++                        .foregroundStyle(.secondary)
++                        .monospacedDigit()
++                    if abs(entry.effectiveDisplayVerticalZoom - 1.0) > 0.005 {
++                        Button("100%") { entry.displayVerticalZoom = nil }
++                            .font(.caption)
++                            .buttonStyle(.borderless)
++                    }
++                }
++                Slider(
++                    value: Binding(
++                        get: { entry.effectiveDisplayVerticalZoom },
++                        set: { entry.displayVerticalZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
++                    ),
++                    in: LibraryEntry.displayZoomRange,
++                    step: 0.01
++                )
++                Text("Height only, centred. 100% = normal proportions.")
++                    .font(.caption).foregroundStyle(.secondary)
++            }
+             // Every setting here is the Desktop's too: its programs present through
+             // the same path, and its launch applies them like a game's
+             // (applyEnvironment, gameConfigText). check-frontend holds the parity.
+@@ -5087,7 +5132,7 @@ struct DisplayRateSettings: View {
+                 LogStore.shared.log("[runtime-settings] promote=\(on ? 1 : 0)")
+             }))
+         } header: { Text("Display") } footer: {
+-            Text("On by default on 120 Hz displays (perf patch). On a 120 Hz display, keeps the panel at 120 Hz during a game's 60 FPS limit so a frame that misses one refresh waits 8 ms instead of 17 ms. Uses more power.")
++            Text("Off by default (60 Hz, cooler). Turn on to hold 120 Hz during a game's 60 FPS limit for smoother pacing; uses more power and runs hotter.")
+         }
+     }
+ }
+@@ -6048,6 +6093,13 @@ struct LibraryHUD: View {
+                     }
+                 }
+                 Text("Default 95%. 100% = whole picture, centred, never stretched. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                LabeledContent("Vertical zoom") {
++                    HStack {
++                        Text("\(Int((model.displayVerticalZoom * 100).rounded()))%")
++                        Slider(value: $model.displayVerticalZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
++                    }
++                }
++                Text("Height only, centred. 100% = normal proportions. Applies at once.").font(.caption).foregroundStyle(.secondary)
+                 KeyRemapSettings()
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
+@@ -6155,7 +6207,7 @@ struct LibraryHUD: View {
+                     } label: {
+                         Label("Close game, back to library", systemImage: "xmark.octagon").foregroundStyle(.red)
+                     }.tint(.red)
+-                    Text("Use this if Quit game does nothing. Closes the game and returns to the library; Madeira stays open. Unsaved game progress is lost.").font(.caption).foregroundStyle(.secondary)
++                    Text("Use this if Quit game does nothing. Sends Alt+F4 and closes the desktop; returns to the library only once the game really stops. If it still will not stop, the menu offers Close Madeira. Unsaved game progress is lost.").font(.caption).foregroundStyle(.secondary)
+                 }
+                 if model.dockGameEnded {
+                     Button {
