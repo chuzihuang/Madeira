@@ -1,0 +1,66 @@
+diff --git a/build/win32u-unix/driver_ios.c b/build/win32u-unix/driver_ios.c
+--- a/build/win32u-unix/driver_ios.c
++++ b/build/win32u-unix/driver_ios.c
+@@ -136,6 +136,7 @@
+ }
+ 
+ static void ios_foreground_if_none( const char *why );   /* MADEIRA_INPUT_FOREGROUND, below */
++static HWND ios_main_window( DWORD pid );   /* fix15 key diagnostic, below */
+ 
+ /* C bridge for Winios.m to inject mouse input without pulling in Wine
+  * headers into Obj-C (where INPUT/HWND/etc. would conflict with UIKit
+@@ -245,7 +246,53 @@
+     input.ki.dwExtraInfo = 0;
+ 
+     ios_foreground_if_none( "an injected key" );
+-    st = send_hardware_message( NULL, 0, &input, 0 );
++    /* fix15 diagnostic (log only, no behaviour change): Space/Enter reach
++     * Wine (drv_post_key status=0) but the game does not react, while mouse
++     * and touch work. Record, at the moment of posting, the foreground
++     * (game) window, the foreground thread's active/focus/capture windows
++     * and the caller's own GUI state, so the log shows whether keyboard
++     * focus actually lies inside the game window. First 64 Space/Enter
++     * key-downs only. */
++    {
++        BOOL diag = (vk == VK_SPACE || vk == VK_RETURN) && !(flags & KEYEVENTF_KEYUP);
++        HWND fg = 0, main_fg = 0, main_caller = 0, focus_root = 0;
++        GUITHREADINFO fg_gui, gui;
++        DWORD fg_pid = 0, fg_tid = 0;
++        static unsigned diag_cnt;
++
++        memset( &fg_gui, 0, sizeof(fg_gui) );
++        memset( &gui, 0, sizeof(gui) );
++        fg_gui.cbSize = gui.cbSize = sizeof(gui);
++        if (diag && diag_cnt < 64)
++        {
++            fg = NtUserGetForegroundWindow();
++            if (fg) fg_tid = get_window_thread( fg, &fg_pid );
++            NtUserGetGUIThreadInfo( 0, &fg_gui );   /* 0: the foreground thread */
++            NtUserGetGUIThreadInfo( GetCurrentThreadId(), &gui );
++            if (fg_gui.hwndFocus) focus_root = NtUserGetAncestor( fg_gui.hwndFocus, GA_ROOT );
++            main_fg = ios_main_window( fg_pid ? fg_pid : GetCurrentProcessId() );
++            if (fg_pid && fg_pid != GetCurrentProcessId())
++                main_caller = ios_main_window( GetCurrentProcessId() );
++            else
++                main_caller = main_fg;
++        }
++        st = send_hardware_message( NULL, 0, &input, 0 );
++        if (diag && diag_cnt < 64)
++        {
++            diag_cnt++;
++            dprintf( 2, "[winios] fix15 key-diag #%u vk=0x%02x scan=0x%02x flags=0x%x status=0x%x "
++                        "caller pid=%04x tid=%04x caller-active=%p caller-focus=%p "
++                        "fg=%p fg-pid=%04x fg-tid=%04x fg-active=%p fg-focus=%p fg-capture=%p "
++                        "focus-root=%p focus-in-fg=%d focus-is-fg=%d main(fg-pid)=%p main-is-fg=%d main(caller)=%p\n",
++                     diag_cnt, vk, scan & 0xff, flags, (unsigned)st,
++                     (unsigned)GetCurrentProcessId(), (unsigned)GetCurrentThreadId(),
++                     gui.hwndActive, gui.hwndFocus,
++                     fg, (unsigned)fg_pid, (unsigned)fg_tid,
++                     fg_gui.hwndActive, fg_gui.hwndFocus, fg_gui.hwndCapture,
++                     focus_root, fg && focus_root == fg, fg && fg_gui.hwndFocus == fg,
++                     main_fg, fg && main_fg == fg, main_caller );
++        }
++    }
+     {
+         /* ml647: COUNT EVENTS, and never let a cap masquerade as absence. The
+          * old "first 40 lines" cap was exhausted by arrow keys early in the
