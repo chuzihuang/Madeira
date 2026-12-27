@@ -1,0 +1,125 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 43f824a..3d99fcf 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -228,7 +228,7 @@ final class MetalBackedView: UIView {
+ 
+     private func effectiveDisplayZoom() -> CGFloat {
+         let library = LibraryModel.shared
+-        return 1.0  // fix8: stock display, zoom disabled
++        return library.current != nil ? CGFloat(library.displayZoom) : 0.95
+     }
+ 
+     /// The presented drawable's size, or `.zero` until this session has
+@@ -269,8 +269,9 @@ final class MetalBackedView: UIView {
+         // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
+         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
+         let guest = guestSize(), mode = effectiveDisplayMode(), zoom = effectiveDisplayZoom()
+-        let line = String(format: "mode=%@ zoom=%.2f guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
+-                          mode.rawValue, zoom, guest.width, guest.height, bounds.width, bounds.height,
++        let drawable = drawableAspect()
++        let line = String(format: "mode=%@ zoom=%.2f guest=%.0fx%.0f drawable=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
++                          mode.rawValue, zoom, guest.width, guest.height, drawable.width, drawable.height, bounds.width, bounds.height,
+                           r.minX, r.minY, r.width, r.height)
+         if line != Self.lastApplied {
+             Self.lastApplied = line
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index 5f70f19..e66cdc6 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -68,12 +68,16 @@ enum GameSurfaceLayout {
+     static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0) -> CGRect {
+         guard guest.width > 0, guest.height > 0,
+               bounds.width > 0, bounds.height > 0 else { return bounds }
+-        _ = zoom  // fix8: display restored to stock v0.2.0; slider is a no-op
+-        if mode == .stretch { return bounds }
+-        let useDrawable = mode == .aspect && aspect.width > 0 && aspect.height > 0
+-        let shape = useDrawable ? aspect : guest
+-        let sx = bounds.width / shape.width, sy = bounds.height / shape.height
+-        let scale = mode == .fill ? max(sx, sy) : min(sx, sy)
++        // fix9: uniform scale only. The whole presented frame (drawable
++        // shape when known, else guest monitor) letterboxes centred at
++        // 100%; Zoom scales that rect around the screen centre. Fill and
++        // Stretch are ignored here: Fill cropped the sides at 1920x1080
++        // and Stretch distorted characters. 960x540 showed everything
++        // because it is 16:9; 1920x1080 is the same shape, sharper.
++        _ = mode
++        let z = min(max(zoom, 0.5), 1.33)
++        let shape = (aspect.width > 0 && aspect.height > 0) ? aspect : guest
++        let scale = min(bounds.width / shape.width, bounds.height / shape.height) * z
+         let w = shape.width * scale, h = shape.height * scale
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 87e2c40..943a800 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -374,7 +374,7 @@ struct LibraryEntry: Codable, Identifiable {
+     var displayMode: DisplayMode { display.flatMap(DisplayMode.init(rawValue:)) ?? .fit }
+     static let displayZoomRange: ClosedRange<Double> = 0.5...1.33
+     var effectiveDisplayZoom: Double {
+-        min(max(displayZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
++        min(max(displayZoom ?? 0.95, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+     }
+ 
+     var launchArguments: String {
+@@ -1036,7 +1036,7 @@ final class LibraryModel: ObservableObject {
+     }
+     /// Zoom factor (0.50-1.33; 1.00 = whole picture centred, below pulls
+     /// back, above pushes in and crops symmetrically).
+-    @Published var displayZoom: Double = 1.0 {
++    @Published var displayZoom: Double = 0.95 {
+         didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
+     }
+     @Published var error: String? { didSet { if error != nil { preparing = nil } } }
+@@ -1948,7 +1948,7 @@ final class LibraryModel: ObservableObject {
+             // hides that picker and leaves the stored choice alone.
+             if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") {
+                 entry.display = displayMode.rawValue
+-                entry.displayZoom = abs(displayZoom - 1.0) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
++                entry.displayZoom = abs(displayZoom - 0.95) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
+             }
+             save(entry)
+         }
+@@ -1971,7 +1971,7 @@ final class LibraryModel: ObservableObject {
+         current = nil; activeEntry = nil; menu = false; sessionMessage = ""
+         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
+         displayMode = .fit
+-        displayZoom = 1.0
++        displayZoom = 0.95
+         LogStore.shared.setDisplayActive(true)
+         launching = false; launchLogs = false; LibraryKeyboard.hide()
+         DockStartScreen.shared.finish()
+@@ -4273,7 +4273,7 @@ struct LibraryDetail: View {
+                         .foregroundStyle(.secondary)
+                         .monospacedDigit()
+                     if abs(entry.effectiveDisplayZoom - 1.0) > 0.005 {
+-                        Button("100%") { entry.displayZoom = nil }
++                        Button("100%") { entry.displayZoom = 1.0 }
+                             .font(.caption)
+                             .buttonStyle(.borderless)
+                     }
+@@ -4281,12 +4281,12 @@ struct LibraryDetail: View {
+                 Slider(
+                     value: Binding(
+                         get: { entry.effectiveDisplayZoom },
+-                        set: { entry.displayZoom = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
++                        set: { entry.displayZoom = abs($0 - 0.95) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
+                     ),
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
+-                Text("50%-133%. 100% = whole picture, centred. Below pulls back, above pushes in.")
++                Text("Default 95%. 100% = whole picture, centred, never stretched. For a 16:9 game use 1920x1080 + Zoom 95% for a sharp full picture.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             // Every setting here is the Desktop's too: its programs present through
+@@ -6047,7 +6047,7 @@ struct LibraryHUD: View {
+                         Slider(value: $model.displayZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
+-                Text("50%-133%. 100% = whole picture. Below pulls back, above pushes in. Applies at once, centred.").font(.caption).foregroundStyle(.secondary)
++                Text("Default 95%. 100% = whole picture, centred, never stretched. Applies at once.").font(.caption).foregroundStyle(.secondary)
+                 KeyRemapSettings()
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
