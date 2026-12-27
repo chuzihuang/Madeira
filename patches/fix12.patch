@@ -1,0 +1,100 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 2474a32..1e5d62d 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -1189,16 +1189,19 @@ extension MetalBackedView: UIKeyInput {
+     func insertText(_ text: String) {
+         // A hardware keyboard's presses reach Wine raw (HardwareInput); UIKit
+         // also delivers them here as text, which would type every key twice.
+-        if HardwareInput.shared.handlesTyping { return }
++        // fix12: no global text-channel switch; dedup is per-key so one
++        // raw key (e.g. space) cannot silence every other key.
+         HardwareInput.shared.cancelPaste()
+         for ch in text {
+             // fix8: Magic Keyboard may deliver text without raw GCKeyboard
+             // events; top-left key arrives as ` / ~ and must act as Esc.
+             if (ch == "`" || ch == "~"), KeyRemap.mapTildeToEsc {
++                if HardwareInput.shared.shouldSuppressText(vk: 0x1B) { continue }
+                 winios_post_key(0x1B, 1); winios_post_key(0x1B, 0); continue
+             }
+             guard let (rawVK, shift) = MetalBackedView.vkForChar(ch) else { continue }
+             let vk = KeyRemap.apply(letterVK: rawVK)
++            if HardwareInput.shared.shouldSuppressText(vk: vk) { continue }
+             if shift { winios_post_key(0x10, 1) }   // VK_SHIFT down
+             winios_post_key(vk, 1)
+             winios_post_key(vk, 0)
+@@ -1207,7 +1210,7 @@ extension MetalBackedView: UIKeyInput {
+     }
+ 
+     func deleteBackward() {
+-        if HardwareInput.shared.handlesTyping { return }
++        if HardwareInput.shared.shouldSuppressText(vk: 0x08) { return }
+         HardwareInput.shared.cancelPaste()
+         winios_post_key(0x08, 1)   // VK_BACK down
+         winios_post_key(0x08, 0)
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index e866ade..bba06ff 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -829,6 +829,17 @@ final class HardwareInput: ObservableObject {
+     private var keyLogSession: UUID?
+     private var focusPollCount = 0
+     private(set) var rawKeysSeen = 0
++    // fix12 per-key dedup between raw GCKeyboard and insertText channels.
++    // While a raw key is physically held, its text repeats are ignored for
++    // the whole hold (not just 0.35 s), so long-press is never interrupted
++    // by a text-channel tap. Other keys keep using the text channel.
++    private var rawHeldVKs: Set<Int32> = []
++    private var lastRawPress: [Int32: Date] = [:]
++    func shouldSuppressText(vk: Int32) -> Bool {
++        if rawHeldVKs.contains(vk) { return true }
++        guard let at = lastRawPress[vk] else { return false }
++        return Date().timeIntervalSince(at) < 0.35
++    }
+     private var pasteText = PasteQueue()
+     private var pasteTimer: Timer?
+     private var pasteInterval = 0.01
+@@ -1234,6 +1245,12 @@ final class HardwareInput: ObservableObject {
+             return
+         }
+         refreshFocus("key")
++        if pressed {
++            rawHeldVKs.insert(vk); rawHeldVKs.insert(KeyRemap.apply(letterVK: vk))
++            lastRawPress[vk] = Date(); lastRawPress[KeyRemap.apply(letterVK: vk)] = Date()
++        } else {
++            rawHeldVKs.remove(vk); rawHeldVKs.remove(KeyRemap.apply(letterVK: vk))
++        }
+         if pressed {
+             if keyLogSession != LibraryModel.shared.current {
+                 keyLogSession = LibraryModel.shared.current
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index a7aa5f9..546a36d 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1932,6 +1932,7 @@ final class LibraryModel: ObservableObject {
+             winios_post_key(0x73, 0); winios_post_key(0x12, 0)
+             winios_close_desktop()
+         }
++        // fix12: no auto-Enter, no timed exit(0); manual Close Madeira only.
+         // fix10 escalation: still running after 6 s -> Alt+F4 + close
+         // desktop again. Never fake-return; poll()/finish() returns to
+         // the library only once process and wineserver are gone, else
+@@ -6788,16 +6789,16 @@ final class LibraryKeyInput: UIView, UIKeyInput {
+     }
+     private func press(_ vk: Int32) { winios_post_key(vk, 1); winios_post_key(vk, 0) }
+     func insertText(_ text: String) {
+-        if HardwareInput.shared.handlesTyping { return }
+         HardwareInput.shared.cancelPaste()
+         for ch in text {
+             guard let (vk, shift) = MetalBackedView.vkForChar(ch) else { continue }
++            if HardwareInput.shared.shouldSuppressText(vk: vk) { continue }
+             let temporary = shift && !held.contains(0x10)
+             if temporary { winios_post_key(0x10, 1) }; press(vk); if temporary { winios_post_key(0x10, 0) }
+         }
+     }
+     func deleteBackward() {
+-        if !HardwareInput.shared.handlesTyping { HardwareInput.shared.cancelPaste(); press(0x08) }
++        if !HardwareInput.shared.shouldSuppressText(vk: 0x08) { HardwareInput.shared.cancelPaste(); press(0x08) }
+     }
+     func releaseModifiers() {
+         for key in held { winios_post_key(key, 0) }
