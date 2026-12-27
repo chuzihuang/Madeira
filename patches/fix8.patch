@@ -1,0 +1,101 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 8cebacf..43f824a 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -228,7 +228,7 @@ final class MetalBackedView: UIView {
+ 
+     private func effectiveDisplayZoom() -> CGFloat {
+         let library = LibraryModel.shared
+-        return library.current != nil ? CGFloat(library.displayZoom) : 1.0
++        return 1.0  // fix8: stock display, zoom disabled
+     }
+ 
+     /// The presented drawable's size, or `.zero` until this session has
+@@ -1185,7 +1185,13 @@ extension MetalBackedView: UIKeyInput {
+         if HardwareInput.shared.handlesTyping { return }
+         HardwareInput.shared.cancelPaste()
+         for ch in text {
+-            guard let (vk, shift) = MetalBackedView.vkForChar(ch) else { continue }
++            // fix8: Magic Keyboard may deliver text without raw GCKeyboard
++            // events; top-left key arrives as ` / ~ and must act as Esc.
++            if (ch == "`" || ch == "~"), KeyRemap.mapTildeToEsc {
++                winios_post_key(0x1B, 1); winios_post_key(0x1B, 0); continue
++            }
++            guard let (rawVK, shift) = MetalBackedView.vkForChar(ch) else { continue }
++            let vk = KeyRemap.apply(letterVK: rawVK)
+             if shift { winios_post_key(0x10, 1) }   // VK_SHIFT down
+             winios_post_key(vk, 1)
+             winios_post_key(vk, 0)
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index 9c235c0..5f70f19 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -68,18 +68,12 @@ enum GameSurfaceLayout {
+     static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0) -> CGRect {
+         guard guest.width > 0, guest.height > 0,
+               bounds.width > 0, bounds.height > 0 else { return bounds }
+-        let z = min(max(zoom, 0.5), 1.33)
+-        // Lens, not photo-shrink: at 100% the WHOLE presented frame fits
+-        // centred (1664x1248 Fit as in the official build); below 100% it
+-        // pulls back showing the complete frame smaller; above 100% it
+-        // pushes in and crops symmetrically. Shape is the drawable (what
+-        // is actually presented) when known, else the guest monitor, in
+-        // every mode: Fill/Stretch cropping at <=100% hid the right edge
+-        // and made buttons unreachable. Mouse/touch map through this same
+-        // rect (mapPoint), so input stays aligned at every zoom.
+-        _ = mode
+-        let shape = (aspect.width > 0 && aspect.height > 0) ? aspect : guest
+-        let scale = min(bounds.width / shape.width, bounds.height / shape.height) * z
++        _ = zoom  // fix8: display restored to stock v0.2.0; slider is a no-op
++        if mode == .stretch { return bounds }
++        let useDrawable = mode == .aspect && aspect.width > 0 && aspect.height > 0
++        let shape = useDrawable ? aspect : guest
++        let sx = bounds.width / shape.width, sy = bounds.height / shape.height
++        let scale = mode == .fill ? max(sx, sy) : min(sx, sy)
+         let w = shape.width * scale, h = shape.height * scale
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index abbccf7..e866ade 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -794,7 +794,7 @@ final class HardwareInput: ObservableObject {
+         getenv("MADEIRA_XCTEST_TYPING").map { String(cString: $0) } == "1"
+             && LibraryKeyboard.input?.isFirstResponder == true
+     }
+-    var handlesTyping: Bool { Self.enabled && keyboardConnected && !libraryTypingOwnsKeys }
++    var handlesTyping: Bool { Self.enabled && keyboardConnected && rawKeysSeen > 0 && !libraryTypingOwnsKeys }
+ 
+     // MARK: focus (main thread)
+ 
+@@ -828,6 +828,7 @@ final class HardwareInput: ObservableObject {
+     private var keyLogCount = 0
+     private var keyLogSession: UUID?
+     private var focusPollCount = 0
++    private(set) var rawKeysSeen = 0
+     private var pasteText = PasteQueue()
+     private var pasteTimer: Timer?
+     private var pasteInterval = 0.01
+@@ -1066,7 +1067,13 @@ final class HardwareInput: ObservableObject {
+     private func evaluateFocus(_ why: String) {
+         installTouchObserver()
+         let base = computeBaseFocus()
+-        let keyboard = base && !typingElsewhere() && !libraryTypingOwnsKeys
++        // fix8: Magic Keyboard keys were gated off (only space got through)
++        // while a game was running with the menu closed. A running game +
++        // closed menu + active app is focus enough for the keyboard; the
++        // presented-controller/scene checks in computeBaseFocus must not
++        // starve WASD. Typing in a real text field still wins.
++        let inGame = LibraryModel.shared.current != nil && !LibraryModel.shared.menu && appActive
++        let keyboard = (base || inGame) && !typingElsewhere() && !libraryTypingOwnsKeys
+         // iPhone: the AssistiveTouch pointer's hover ends whenever it stops
+         // against a screen edge, while GCMouse deltas keep coming; following
+         // hover there dropped mouse-look at every edge. Clicks decide instead.
+@@ -1216,6 +1223,7 @@ final class HardwareInput: ObservableObject {
+ 
+     private func key(_ code: GCKeyCode, _ pressed: Bool) {
+         tickKeys += 1
++        rawKeysSeen += 1
+         // Magic Keyboard top-left (~) maps to VK_ESCAPE in HardwareKeyMap
+         // (mapTildeToEsc) and travels the ORIGINAL gated path below: the
+         // fix3/fix4 direct-post path broke a keyboard that worked stock.
