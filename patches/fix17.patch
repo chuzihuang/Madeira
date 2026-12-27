@@ -1,0 +1,135 @@
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index b2e7c74..418ec3c 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -78,9 +78,15 @@ enum GameSurfaceLayout {
+         let z = min(max(zoom, 0.5), 1.33)
+         let shape = (aspect.width > 0 && aspect.height > 0) ? aspect : guest
+         let scale = min(bounds.width / shape.width, bounds.height / shape.height) * z
+-        let vz = min(max(verticalZoom, 0.5), 1.33) // fix16: proportional - reveals top/bottom, never distorts
+-        let hz = min(max(horizontalZoom, 0.5), 1.33) // horizontal completeness: width only, independent
+-        let w = shape.width * scale * vz * hz, h = shape.height * scale * vz
++        // fix17: presentation is Zoom only (proportional, never distorts).
++        // Vertical/Horizontal completeness change the guest viewport size
++        // at launch (LibraryEntry.effectiveResolution): a taller guest
++        // renders more top/bottom scene at the same width scale, a wider
++        // guest more left/right. Scaling the rect per-axis either distorts
++        // (height-only) or duplicates Zoom (proportional), so the rect
++        // itself stays the guest's shape.
++        _ = verticalZoom; _ = horizontalZoom
++        let w = shape.width * scale, h = shape.height * scale
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+                       width: w, height: h)
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 99dbc0b..22673a7 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -387,8 +387,26 @@ struct LibraryEntry: Codable, Identifiable {
+         min(max(displayHorizontalZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+     }
+ 
++    /// fix17: completeness as guest viewport. Horizontal scales the guest
++    /// width, Vertical the guest height, so the game itself renders more
++    /// or less scene on that axis; the presented rect keeps the guest's
++    /// shape and Zoom scales it proportionally. No axis is stretched, so
++    /// characters never distort, and neither slider duplicates Zoom.
++    /// Applies at launch (virtual monitor + Unity size arguments).
++    var effectiveResolution: String {
++        let parts = resolution.lowercased().split(separator: "x").compactMap { Int($0) }
++        guard parts.count == 2, parts[0] > 0, parts[1] > 0 else { return resolution }
++        func axis(_ base: Int, _ factor: Double, _ lo: Int, _ hi: Int) -> Int {
++            let v = Int((Double(base) * factor).rounded())
++            return min(max(v - v % 2, lo), hi) // even, clamped
++        }
++        let w = axis(parts[0], effectiveDisplayHorizontalZoom, 640, 3840)
++        let h = axis(parts[1], effectiveDisplayVerticalZoom, 360, 2160)
++        return "\(w)x\(h)"
++    }
++
+     var launchArguments: String {
+-        if desktop == true { return "/desktop=shell,\(resolution) C:\\windows\\system32\\services.exe" }
++        if desktop == true { return "/desktop=shell,\(effectiveResolution) C:\\windows\\system32\\services.exe" }
+         return launchCommand.args
+     }
+ 
+@@ -527,7 +545,7 @@ struct LibraryEntry: Codable, Identifiable {
+             let folder = exeURL.deletingLastPathComponent()
+             let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+             let isUnity = names.contains("UnityPlayer.dll") || names.contains { $0.hasSuffix("_Data") }
+-            let parts = resolution.lowercased().split(separator: "x").compactMap { Int($0) }
++            let parts = effectiveResolution.lowercased().split(separator: "x").compactMap { Int($0) }
+             if isUnity, parts.count == 2 {
+                 let unity = "-screen-width \(parts[0]) -screen-height \(parts[1]) -screen-fullscreen 0"
+                 extra = extra.isEmpty ? unity : extra + " " + unity
+@@ -537,7 +555,7 @@ struct LibraryEntry: Codable, Identifiable {
+         let parent = batch ? nil : parent
+         if runsInDesktop {
+             let program = parent.map { quoted($0) + " " + quoted(path) } ?? quoted(path)
+-            return ("explorer.exe", "/desktop=shell,\(resolution) " + withExtra(batch ? "cmd /c \(quoted(path))" : program))
++            return ("explorer.exe", "/desktop=shell,\(effectiveResolution) " + withExtra(batch ? "cmd /c \(quoted(path))" : program))
+         }
+         if batch { return ("C:\\windows\\system32\\cmd.exe", withExtra("/c \(quoted(path))")) }
+         if let parent { return (parent, withExtra(quoted(path))) }
+@@ -877,7 +895,7 @@ struct LibraryEntry: Codable, Identifiable {
+         if usesLaunchOptions {
+             fputs("[library] ml1163 start=\(runsInDesktop ? "desktop" : "direct") batch=\(isBatch ? 1 : 0) services=\(servicesScript != nil ? 1 : 0) cwd=\(launchDirectory)\n", stderr)
+         }
+-        LogStore.shared.log("[display-shape] resolution=\(resolution) mode=\(displayMode.rawValue)")
++        LogStore.shared.log("[display-shape] resolution=\(resolution) effective=\(effectiveResolution) mode=\(displayMode.rawValue)")
+     }
+ 
+     /// What the bridge starts. Set on the main thread before the session begins.
+@@ -890,7 +908,7 @@ struct LibraryEntry: Codable, Identifiable {
+             // the virtual monitor follows this entry's Resolution, as below. "The game" starts
+             // its own program below, like any library game.
+             if !startsSteamGameDirectly {
+-                GuestDisplay.configureSessionDefault(view: CGSize(width: 1280, height: 720), knob: resolution)
++                GuestDisplay.configureSessionDefault(view: CGSize(width: 1280, height: 720), knob: effectiveResolution)
+                 return
+             }
+         }
+@@ -929,7 +947,7 @@ struct LibraryEntry: Codable, Identifiable {
+         // for direct launches (desktop sessions keep their own desktop).
+         if desktop == true || runsInDesktop { unsetenv("MADEIRA_DIRECT_WINDOW_SIZE") }
+         else if MadeiraConfig.get("env.MADEIRA_DIRECT_WINDOW_SIZE") == nil { setenv("MADEIRA_DIRECT_WINDOW_SIZE", "1", 1) }
+-        GuestDisplay.configureSessionDefault(view: CGSize(width: 1280, height: 720), knob: resolution)
++        GuestDisplay.configureSessionDefault(view: CGSize(width: 1280, height: 720), knob: effectiveResolution)
+     }
+ }
+ 
+@@ -4361,7 +4379,7 @@ struct LibraryDetail: View {
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
+-                Text("Reveals top and bottom: picture shrinks proportionally, no distortion. Independent of the other sliders.")
++                Text("Guest view height: higher renders more top/bottom scene, no distortion. Applies next launch.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             VStack(alignment: .leading, spacing: 4) {
+@@ -4385,7 +4403,7 @@ struct LibraryDetail: View {
+                     in: LibraryEntry.displayZoomRange,
+                     step: 0.01
+                 )
+-                Text("Width only, centred, independent of height. Lower it to reveal left and right edges.")
++                Text("Guest view width: higher renders more left/right scene, no distortion. Applies next launch.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             // Every setting here is the Desktop's too: its programs present through
+@@ -6153,14 +6171,14 @@ struct LibraryHUD: View {
+                         Slider(value: $model.displayVerticalZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
+-                Text("Lower to reveal top and bottom. Shrinks proportionally, no distortion. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                Text("Higher = taller guest view, more top/bottom scene, no distortion. Restart game to apply.").font(.caption).foregroundStyle(.secondary)
+                 LabeledContent("Horizontal completeness") {
+                     HStack {
+                         Text("\(Int((model.displayHorizontalZoom * 100).rounded()))%")
+                         Slider(value: $model.displayHorizontalZoom, in: LibraryEntry.displayZoomRange, step: 0.01)
+                     }
+                 }
+-                Text("Width only, independent of height. Lower it to reveal left and right. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                Text("Higher = wider guest view, more left/right scene, no distortion. Restart game to apply.").font(.caption).foregroundStyle(.secondary)
+                 KeyRemapSettings()
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
