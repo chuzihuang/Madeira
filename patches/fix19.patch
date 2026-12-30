@@ -1,0 +1,233 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index c6677da..2851827 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -235,12 +235,12 @@ final class MetalBackedView: UIView {
+ 
+     private func effectiveVerticalZoom() -> CGFloat {
+         let library = LibraryModel.shared
+-        return library.current != nil ? CGFloat(library.displayVerticalZoom) : 1.0
++        return library.current != nil ? CGFloat(library.displayVerticalStretch) : 1.0
+     }
+ 
+     private func effectiveHorizontalZoom() -> CGFloat {
+         let library = LibraryModel.shared
+-        return library.current != nil ? CGFloat(library.displayHorizontalZoom) : 1.0
++        return library.current != nil ? CGFloat(library.displayHorizontalStretch) : 1.0
+     }
+ 
+     /// The presented drawable's size, or `.zero` until this session has
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index 78c81aa..aeae0b4 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -78,15 +78,18 @@ enum GameSurfaceLayout {
+         let z = min(max(zoom, 0.5), 1.33)
+         let shape = (aspect.width > 0 && aspect.height > 0) ? aspect : guest
+         let scale = min(bounds.width / shape.width, bounds.height / shape.height) * z
+-        // fix17: presentation is Zoom only (proportional, never distorts).
+-        // Vertical/Horizontal completeness change the guest viewport size
+-        // at launch (LibraryEntry.effectiveResolution): a taller guest
+-        // renders more top/bottom scene at the same width scale, a wider
+-        // guest more left/right. Scaling the rect per-axis either distorts
+-        // (height-only) or duplicates Zoom (proportional), so the rect
+-        // itself stays the guest's shape.
+-        _ = verticalZoom; _ = horizontalZoom
+-        let w = shape.width * scale, h = shape.height * scale
++        // fix19: three independent controls, one formula each.
++        //   final width  = shape.width  * scale * horizontalZoom
++        //   final height = shape.height * scale * verticalZoom
++        // where scale already carries Zoom (single proportional scale).
++        // All three at 100% reproduces fix18 exactly. Vertical stretches
++        // height only, Horizontal width only; either one off 100%
++        // distorts characters on purpose (user-requested), and neither
++        // reveals content the game already cropped internally. Touch and
++        // mouse mapping share this rect (map below), so input follows.
++        let vz = min(max(verticalZoom, 0.5), 1.33)
++        let hz = min(max(horizontalZoom, 0.5), 1.33)
++        let w = shape.width * scale * hz, h = shape.height * scale * vz
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+                       width: w, height: h)
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 5c36838..23bf3fa 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -197,10 +197,14 @@ struct LibraryEntry: Codable, Identifiable {
+     var display: String?
+     /// Per-game Fit-based zoom factor (0.50-1.33; 1.00 = Fit; nil = 1.00).
+     var displayZoom: Double?
+-    /// Per-game vertical-only zoom (0.50-1.33; nil = 1.00, undistorted).
+-    var displayVerticalZoom: Double?
+-    /// Per-game horizontal-only zoom (0.50-1.33; nil = 1.00). Independent of vertical.
+-    var displayHorizontalZoom: Double?
++    /// fix19 per-game vertical stretch (0.50-1.33; nil = 1.00). Height
++    /// only; off 100% distorts. Renamed from the old vertical-zoom key so
++    /// values saved by fix13-fix17 (different semantics) are ignored
++    /// and every game starts back at 100% instead of stretching silently.
++    var displayVerticalStretch: Double?
++    /// fix19 per-game horizontal stretch (0.50-1.33; nil = 1.00). Width
++    /// only; renamed from the old horizontal-zoom key for the same reset.
++    var displayHorizontalStretch: Double?
+     /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
+     var fpsMode = 1
+     /// FEX's X87ReducedPrecision for this game: true exports 1 (reduced, fast).
+@@ -381,19 +385,19 @@ struct LibraryEntry: Codable, Identifiable {
+         // fix18: default 100% fits the chosen aspect to the whole screen.
+         min(max(displayZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+     }
+-    var effectiveDisplayVerticalZoom: Double {
+-        min(max(displayVerticalZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
++    var effectiveDisplayVerticalStretch: Double {
++        min(max(displayVerticalStretch ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+     }
+-    var effectiveDisplayHorizontalZoom: Double {
+-        min(max(displayHorizontalZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
++    var effectiveDisplayHorizontalStretch: Double {
++        min(max(displayHorizontalStretch ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
+     }
+ 
+     /// fix18: the picked resolution IS the aspect preset (16:9 / 4:3 /
+     /// 3:2 / 16:10 / 21:9 groups). It is used exactly as picked, at
+     /// whatever size, and Zoom fits that ratio to the whole screen
+-    /// proportionally in one scale. The old vertical/horizontal
+-    /// completeness sliders no longer reshape the guest, so there is
+-    /// no second, hidden scaling and characters never distort.
++    /// proportionally in one scale. fix19's vertical/horizontal stretch
++    /// sliders act on the presented rect only (GameSurfaceLayout.rect),
++    /// never on the guest size, so resolution stays exactly as picked.
+     var effectiveResolution: String { resolution }
+ 
+     var launchArguments: String {
+@@ -1071,13 +1075,13 @@ final class LibraryModel: ObservableObject {
+     @Published var displayZoom: Double = 1.0 {
+         didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
+     }
+-    /// Vertical completeness (0.50-1.33): proportional, reveals top/bottom, no distortion.
+-    @Published var displayVerticalZoom: Double = 1.0 {
+-        didSet { if abs(displayVerticalZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "vzoom") } }
++    /// fix19 vertical stretch (0.50-1.33): height only, off 100% distorts.
++    @Published var displayVerticalStretch: Double = 1.0 {
++        didSet { if abs(displayVerticalStretch - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "vzoom") } }
+     }
+-    /// Horizontal-only zoom, independent of vertical (completeness left/right).
+-    @Published var displayHorizontalZoom: Double = 1.0 {
+-        didSet { if abs(displayHorizontalZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "hzoom") } }
++    /// fix19 horizontal stretch (0.50-1.33): width only, off 100% distorts.
++    @Published var displayHorizontalStretch: Double = 1.0 {
++        didSet { if abs(displayHorizontalStretch - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "hzoom") } }
+     }
+     @Published var error: String? { didSet { if error != nil { preparing = nil } } }
+     @Published var sessionMessage = ""
+@@ -1771,8 +1775,8 @@ final class LibraryModel: ObservableObject {
+         preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
+         displayMode = entry.displayMode
+         displayZoom = entry.effectiveDisplayZoom
+-        displayVerticalZoom = entry.effectiveDisplayVerticalZoom
+-        displayHorizontalZoom = entry.effectiveDisplayHorizontalZoom
++        displayVerticalStretch = entry.effectiveDisplayVerticalStretch
++        displayHorizontalStretch = entry.effectiveDisplayHorizontalStretch
+         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
+         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+@@ -2005,8 +2009,8 @@ final class LibraryModel: ObservableObject {
+             if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") {
+                 entry.display = displayMode.rawValue
+                 entry.displayZoom = abs(displayZoom - 1.0) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
+-                entry.displayVerticalZoom = abs(displayVerticalZoom - 1.0) > 0.005 ? (displayVerticalZoom * 100).rounded() / 100 : nil
+-                entry.displayHorizontalZoom = abs(displayHorizontalZoom - 1.0) > 0.005 ? (displayHorizontalZoom * 100).rounded() / 100 : nil
++                entry.displayVerticalStretch = abs(displayVerticalStretch - 1.0) > 0.005 ? (displayVerticalStretch * 100).rounded() / 100 : nil
++                entry.displayHorizontalStretch = abs(displayHorizontalStretch - 1.0) > 0.005 ? (displayHorizontalStretch * 100).rounded() / 100 : nil
+             }
+             save(entry)
+         }
+@@ -2030,8 +2034,8 @@ final class LibraryModel: ObservableObject {
+         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
+         displayMode = .fit
+         displayZoom = 1.0
+-        displayVerticalZoom = 1.0
+-        displayHorizontalZoom = 1.0
++        displayVerticalStretch = 1.0
++        displayHorizontalStretch = 1.0
+         LogStore.shared.setDisplayActive(true)
+         launching = false; launchLogs = false; LibraryKeyboard.hide()
+         DockStartScreen.shared.finish()
+@@ -4349,6 +4353,56 @@ struct LibraryDetail: View {
+                 Text("100% = the chosen aspect ratio fitted to the whole screen, proportional, never stretched. Pick the ratio in Resolution (16:9 / 4:3 / 3:2 / 16:10 / 21:9); Zoom is a single scale, no double zoom.")
+                     .font(.caption).foregroundStyle(.secondary)
+             }
++            // fix19: per-axis stretch, back by request. Height only /
++            // width only, default 100%; off 100% distorts on purpose.
++            VStack(alignment: .leading, spacing: 4) {
++                HStack {
++                    Text("Vertical stretch")
++                    Spacer()
++                    Text("\(Int((entry.effectiveDisplayVerticalStretch * 100).rounded()))%")
++                        .foregroundStyle(.secondary)
++                        .monospacedDigit()
++                    if abs(entry.effectiveDisplayVerticalStretch - 1.0) > 0.005 {
++                        Button("100%") { entry.displayVerticalStretch = 1.0 }
++                            .font(.caption)
++                            .buttonStyle(.borderless)
++                    }
++                }
++                Slider(
++                    value: Binding(
++                        get: { entry.effectiveDisplayVerticalStretch },
++                        set: { entry.displayVerticalStretch = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
++                    ),
++                    in: LibraryEntry.displayZoomRange,
++                    step: 0.01
++                )
++                Text("Stretches height only. 100% = undistorted; anything else makes characters taller or squashed.")
++                    .font(.caption).foregroundStyle(.secondary)
++            }
++            VStack(alignment: .leading, spacing: 4) {
++                HStack {
++                    Text("Horizontal stretch")
++                    Spacer()
++                    Text("\(Int((entry.effectiveDisplayHorizontalStretch * 100).rounded()))%")
++                        .foregroundStyle(.secondary)
++                        .monospacedDigit()
++                    if abs(entry.effectiveDisplayHorizontalStretch - 1.0) > 0.005 {
++                        Button("100%") { entry.displayHorizontalStretch = 1.0 }
++                            .font(.caption)
++                            .buttonStyle(.borderless)
++                    }
++                }
++                Slider(
++                    value: Binding(
++                        get: { entry.effectiveDisplayHorizontalStretch },
++                        set: { entry.displayHorizontalStretch = abs($0 - 1.0) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }
++                    ),
++                    in: LibraryEntry.displayZoomRange,
++                    step: 0.01
++                )
++                Text("Stretches width only. 100% = undistorted; anything else makes characters wider or narrower.")
++                    .font(.caption).foregroundStyle(.secondary)
++            }
+             // Every setting here is the Desktop's too: its programs present through
+             // the same path, and its launch applies them like a game's
+             // (applyEnvironment, gameConfigText). check-frontend holds the parity.
+@@ -6108,6 +6162,21 @@ struct LibraryHUD: View {
+                     }
+                 }
+                 Text("100% = chosen aspect fitted to the whole screen, proportional, never stretched. Single scale, no double zoom. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                // fix19: per-axis stretch in-session, same values as
++                // Display settings, saved per game on close.
++                LabeledContent("Vertical stretch") {
++                    HStack {
++                        Text("\(Int((model.displayVerticalStretch * 100).rounded()))%")
++                        Slider(value: $model.displayVerticalStretch, in: LibraryEntry.displayZoomRange, step: 0.01)
++                    }
++                }
++                LabeledContent("Horizontal stretch") {
++                    HStack {
++                        Text("\(Int((model.displayHorizontalStretch * 100).rounded()))%")
++                        Slider(value: $model.displayHorizontalStretch, in: LibraryEntry.displayZoomRange, step: 0.01)
++                    }
++                }
++                Text("Stretch height or width only. 100% = undistorted; off 100% distorts characters. Applies at once.").font(.caption).foregroundStyle(.secondary)
+                 KeyRemapSettings()
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
