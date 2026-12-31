@@ -1,0 +1,544 @@
+diff --git a/app/Madeira.xcodeproj/project.pbxproj b/app/Madeira.xcodeproj/project.pbxproj
+index 5d6c310e..2988edbf 100644
+--- a/app/Madeira.xcodeproj/project.pbxproj
++++ b/app/Madeira.xcodeproj/project.pbxproj
+@@ -213,6 +213,7 @@
+ 		A1000961 /* LibraryGridZoomModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000961 /* LibraryGridZoomModel.swift */; };
+ 		A1000960 /* LibraryGridLevels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000960 /* LibraryGridLevels.swift */; };
+ 		A1000401 /* GuestDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000401 /* GuestDisplay.swift */; };
++		A1000402 /* RPGWebRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000402 /* RPGWebRunner.swift */; };
+ 		A1000243 /* GamepadInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000243 /* GamepadInput.swift */; };
+ 		A1000260 /* PadKeyboardMouse.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000260 /* PadKeyboardMouse.swift */; };
+ 		A1000F51 /* PadAssist.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F51 /* PadAssist.swift */; };
+@@ -508,6 +509,7 @@
+ 		A2000961 /* LibraryGridZoomModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LibraryGridZoomModel.swift"; sourceTree = "<group>"; };
+ 		A2000960 /* LibraryGridLevels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LibraryGridLevels.swift"; sourceTree = "<group>"; };
+ 		A2000401 /* GuestDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestDisplay.swift; sourceTree = "<group>"; };
++		A2000402 /* RPGWebRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RPGWebRunner.swift; sourceTree = "<group>"; };
+ 		A2000243 /* GamepadInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GamepadInput.swift"; sourceTree = "<group>"; };
+ 		A2000260 /* PadKeyboardMouse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PadKeyboardMouse.swift"; sourceTree = "<group>"; };
+ 		A2000F51 /* PadAssist.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PadAssist.swift"; sourceTree = "<group>"; };
+@@ -751,6 +753,7 @@
+ 				A2000961 /* LibraryGridZoomModel.swift */,
+ 				A2000960 /* LibraryGridLevels.swift */,
+ 				A2000401 /* GuestDisplay.swift */,
++				A2000402 /* RPGWebRunner.swift */,
+ 				A2000004 /* JITAllocator.c */,
+ 				A2000005 /* JITAllocator.h */,
+ 				A200000B /* FEXBridge.mm */,
+@@ -1213,6 +1216,7 @@
+ 				A1000961 /* LibraryGridZoomModel.swift in Sources */,
+ 				A1000960 /* LibraryGridLevels.swift in Sources */,
+ 				A1000401 /* GuestDisplay.swift in Sources */,
++				A1000402 /* RPGWebRunner.swift in Sources */,
+ 				A1000004 /* JITAllocator.c in Sources */,
+ 				A1000005 /* EntitlementChecker.swift in Sources */,
+ 				A1000006 /* FEXBridge.mm in Sources */,
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 4aae7c48..72c02189 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -284,10 +284,10 @@ final class MetalBackedView: UIView {
+         // The desktop compositor lays the guest display out in the same rect,
+         // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
+         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
+-        let guest = guestSize(), mode = effectiveDisplayMode(), zoom = effectiveDisplayZoom(), vzoom = effectiveVerticalZoom()
++        let guest = guestSize(), mode = effectiveDisplayMode(), zoom = effectiveDisplayZoom(), vzoom = effectiveVerticalZoom(), hzoom = effectiveHorizontalZoom()
+         let drawable = drawableAspect()
+-        let line = String(format: "mode=%@ zoom=%.2f vzoom=%.2f guest=%.0fx%.0f drawable=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
+-                          mode.rawValue, zoom, vzoom, guest.width, guest.height, drawable.width, drawable.height, bounds.width, bounds.height,
++        let line = String(format: "mode=%@ zoom=%.2f vzoom=%.2f hzoom=%.2f guest=%.0fx%.0f drawable=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
++                          mode.rawValue, zoom, vzoom, hzoom, guest.width, guest.height, drawable.width, drawable.height, bounds.width, bounds.height,
+                           r.minX, r.minY, r.width, r.height)
+         if line != Self.lastApplied {
+             Self.lastApplied = line
+@@ -1361,7 +1361,10 @@ struct ContentView: View {
+          * two-column selection behaviour. */
+         NavigationStack {
+             Group {
+-                if library.enabled && library.current != nil {
++                if library.enabled, let web = library.webSession {
++                    RPGWebView(session: web)
++                        .navigationBarHidden(true)
++                } else if library.enabled && library.current != nil {
+                     sessionBody
+                         .navigationBarHidden(true)
+                 } else if library.enabled {
+@@ -2611,6 +2614,23 @@ struct ContentView: View {
+         var entry = entry
+         let isNew = !library.entries.contains { $0.id == entry.id }
+         if GameRecommendations.prepare(&entry, new: isNew) { library.save(entry) }
++        // fix22: RPG Maker MV/MZ is a web build -- run it in WKWebView,
++        // no Wine and no JIT. XP/VX/VX Ace (RGSS) cannot run here or in
++        // Wine reliably; point those at ZScripter instead of hanging.
++        switch RPGWebDetect.kind(for: entry) {
++        case .mvMz(let index, let root):
++            guard library.current == nil, library.webSession == nil else {
++                library.error = "A session is already running."; return
++            }
++            LogStore.shared.log("[rpg-web] play \(entry.title) (MV/MZ web runner, no JIT)")
++            library.beginWebSession(entry, index: index, root: root)
++            return
++        case .legacyRpgMaker:
++            library.error = "This is an RPG Maker XP/VX/VX Ace game. Madeira's web runner only plays MV/MZ (2015 and newer); play this one in ZScripter."
++            return
++        case .none:
++            break
++        }
+         // A Steam game starts through Madeira Dock with its own launch profile (SteamGames.swift),
+         // unless its Game details page chose "The game": then its own program starts below, like
+         // any library game (SteamDirectStart).
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 90f5ab3b..cd02df0c 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1121,6 +1121,35 @@ final class LibraryModel: ObservableObject {
+     }
+     @Published var current: UUID?
+     @Published var activeEntry: LibraryEntry?
++    /// fix22: a running RPG Maker MV/MZ web session (RPGWebRunner.swift).
++    /// Separate from `current`: no Wine, no JIT, and ending it returns to
++    /// the library ready to start another game in the same app run.
++    @Published var webSession: RPGWebSession?
++    /// The web host view, so ending the session can take a final save dump.
++    weak var webHost: RPGWebHostView?
++    func beginWebSession(_ entry: LibraryEntry, index: URL, root: URL) {
++        displayMode = entry.displayMode
++        displayZoom = entry.effectiveDisplayZoom
++        displayVerticalWindow = entry.effectiveDisplayVerticalWindow
++        displayHorizontalWindow = entry.effectiveDisplayHorizontalWindow
++        displayVerticalCompleteness = entry.effectiveDisplayVerticalCompleteness
++        displayHorizontalCompleteness = entry.effectiveDisplayHorizontalCompleteness
++        var played = entry; played.lastPlayed = Date(); save(played)
++        webSession = RPGWebSession(entry: entry, index: index, root: root)
++    }
++    func endWebSession() {
++        webHost?.finish()
++        if let id = webSession?.entry.id, var entry = entries.first(where: { $0.id == id }) {
++            entry.displayZoom = abs(displayZoom - 1.0) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
++            entry.displayVerticalWindow = abs(displayVerticalWindow - 1.0) > 0.005 ? (displayVerticalWindow * 100).rounded() / 100 : nil
++            entry.displayHorizontalWindow = abs(displayHorizontalWindow - 1.0) > 0.005 ? (displayHorizontalWindow * 100).rounded() / 100 : nil
++            entry.displayVerticalCompleteness = abs(displayVerticalCompleteness - 1.0) > 0.005 ? (displayVerticalCompleteness * 100).rounded() / 100 : nil
++            entry.displayHorizontalCompleteness = abs(displayHorizontalCompleteness - 1.0) > 0.005 ? (displayHorizontalCompleteness * 100).rounded() / 100 : nil
++            save(entry)
++        }
++        webSession = nil
++        webHost = nil
++    }
+     @Published var menu = false
+     @Published var performance = false
+     @Published var liveLogs = false
+@@ -6297,12 +6326,12 @@ struct LibraryHUD: View {
+                 // on the next launch, not mid-session.
+                 SessionTweakSlider(title: "Vertical completeness", value: $model.displayVerticalCompleteness)
+                 SessionTweakSlider(title: "Horizontal completeness", value: $model.displayHorizontalCompleteness)
+-                Text("Resizes the picture on that side; no extra scene. Different values distort. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                Text("Lower to narrow that side and bring edges in; raising past full-screen only crops. Works at every ratio (16:9, 4:3, 3:2, 16:10, 21:9), also after window changes. No extra scene. Different values distort. Applies at once.").font(.caption).foregroundStyle(.secondary)
+                 SessionTweakSlider(title: "Vertical window", value: $model.displayVerticalWindow,
+                                    preview: model.sessionWindowPreview)
+                 SessionTweakSlider(title: "Horizontal window", value: $model.displayHorizontalWindow,
+                                    preview: model.sessionWindowPreview)
+-                Text("Changes the game window size. The effect depends on the game. Restart the game to apply.").font(.caption).foregroundStyle(.secondary)
++                Text("Changes the game window size. The effect depends on the game. Restart the game to apply. Non-native ratios may be cropped by the game itself (common with Unity).").font(.caption).foregroundStyle(.secondary)
+                 Button("Reset all (100%)") {
+                     model.displayZoom = 1.0
+                     model.displayVerticalCompleteness = 1.0
+diff --git a/app/Madeira/RPGWebRunner.swift b/app/Madeira/RPGWebRunner.swift
+new file mode 100644
+index 00000000..e58e2512
+--- /dev/null
++++ b/app/Madeira/RPGWebRunner.swift
+@@ -0,0 +1,393 @@
++import SwiftUI
++import WebKit
++
++// fix22: RPG Maker MV/MZ native web runner. MV (2015) and MZ (2020) games
++// are HTML5: a www/index.html (MV) or index.html (MZ) plus js/ core files.
++// They run in WKWebView directly -- no Wine, no JIT pool, no FEX -- so they
++// start fast, stay cool, and can return to the library and start again in
++// the same app run (unlike a Wine session). Older XP/VX/VX Ace games are
++// RGSS binaries, not web pages; those are detected and pointed at
++// ZScripter instead of being fed to Wine.
++//
++// Display: the web view's frame is GameSurfaceLayout.rect with the entry's
++// chosen resolution as the shape, so Zoom and the two completeness sliders
++// act on it exactly as on a Wine game, at once. The window sliders reshape
++// the guest for Wine; here they only change the shape the page is fitted
++// to on the next start. No virtual buttons are drawn: hardware keyboard
++// (arrows/Z/X native, WASD remapped in JS) and mouse/touch clicks go
++// straight to the page.
++//
++// Saves: MV uses localStorage, MZ uses IndexedDB. Each game has its own
++// origin (madeira-rpg://<entry-id>/), so games never share save keys.
++// MV only: as an extra copy the page also dumps
++// localStorage to a per-game file in Documents/rpg-web-saves/ every few
++// seconds and on exit; the dump is restored into localStorage before the
++// game's own scripts run on the next start.
++
++enum RPGWebKind {
++    case mvMz(index: URL, root: URL)
++    case legacyRpgMaker
++    case none
++}
++
++enum RPGWebDetect {
++    /// The game folder for a library entry: the executable's folder under
++    /// drive_c. MV/MZ Windows builds ship Game.exe beside www/ (MV) or
++    /// index.html (MZ), so the folder is where the web build lives.
++    static func folder(for entry: LibraryEntry) -> URL {
++        let exe = LibraryModel.drive.appendingPathComponent(entry.relativePath)
++        return exe.deletingLastPathComponent()
++    }
++
++    static func kind(for entry: LibraryEntry) -> RPGWebKind {
++        let fm = FileManager.default
++        let folder = folder(for: entry)
++        func exists(_ rel: String) -> Bool {
++            fm.fileExists(atPath: folder.appendingPathComponent(rel).path)
++        }
++        // MV: www/index.html + www/js/rpg_core.js. MZ: index.html +
++        // js/rmmz_core.js. Some repacks put MV's www contents at the root.
++        if exists("www/index.html"), exists("www/js/rpg_core.js") {
++            return .mvMz(index: folder.appendingPathComponent("www/index.html"),
++                         root: folder.appendingPathComponent("www"))
++        }
++        if exists("index.html"), exists("js/rmmz_core.js") || exists("js/rpg_core.js") {
++            return .mvMz(index: folder.appendingPathComponent("index.html"), root: folder)
++        }
++        // XP/VX/VX Ace: RGSS runtime or packed data. Not web, not Wine
++        // friendly here; ZScripter plays these.
++        let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
++        let legacy = names.contains { name in
++            let n = name.lowercased()
++            return n.hasPrefix("rgss") && n.hasSuffix(".dll")
++                || n == "game.rgssad" || n == "game.rgss2a" || n == "game.rgss3a"
++                || n.hasSuffix(".rvdata") || n.hasSuffix(".rvdata2") || n.hasSuffix(".rxdata")
++        }
++        return legacy ? .legacyRpgMaker : .none
++    }
++}
++
++/// One running MV/MZ web session. LibraryModel holds it; nil = library.
++struct RPGWebSession: Identifiable {
++    let id = UUID()
++    let entry: LibraryEntry
++    let index: URL
++    let root: URL
++}
++
++struct RPGWebView: View {
++    let session: RPGWebSession
++    @ObservedObject private var library = LibraryModel.shared
++    @State private var showSliders = false
++
++    var body: some View {
++        GeometryReader { geo in
++            ZStack {
++                Color.black
++                RPGWebContainer(session: session,
++                                shape: shape,
++                                zoom: library.displayZoom,
++                                vertical: library.displayVerticalCompleteness,
++                                horizontal: library.displayHorizontalCompleteness)
++                VStack {
++                    HStack(spacing: 10) {
++                        Button {
++                            library.endWebSession()
++                        } label: {
++                            Label("Library", systemImage: "chevron.left")
++                                .padding(.horizontal, 10).padding(.vertical, 6)
++                                .background(.black.opacity(0.45), in: Capsule())
++                        }
++                        Button {
++                            showSliders.toggle()
++                        } label: {
++                            Label("Display", systemImage: "slider.horizontal.3")
++                                .padding(.horizontal, 10).padding(.vertical, 6)
++                                .background(.black.opacity(0.45), in: Capsule())
++                        }
++                        Spacer()
++                    }
++                    .foregroundStyle(.white)
++                    .padding(12)
++                    if showSliders {
++                        VStack(spacing: 6) {
++                            SessionTweakSlider(title: "Zoom", value: $library.displayZoom)
++                            SessionTweakSlider(title: "Vertical completeness",
++                                               value: $library.displayVerticalCompleteness)
++                            SessionTweakSlider(title: "Horizontal completeness",
++                                               value: $library.displayHorizontalCompleteness)
++                            Text("Lower completeness to narrow that side and bring edges in; raising past full-screen only crops. Applies at once.")
++                                .font(.caption).foregroundStyle(.secondary)
++                            Button("Reset all (100%)") {
++                                library.displayZoom = 1.0
++                                library.displayVerticalCompleteness = 1.0
++                                library.displayHorizontalCompleteness = 1.0
++                            }
++                        }
++                        .padding(14)
++                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
++                        .padding(.horizontal, 40)
++                    }
++                    Spacer()
++                }
++            }
++            .frame(width: geo.size.width, height: geo.size.height)
++        }
++        .ignoresSafeArea()
++        .statusBarHidden(true)
++        .persistentSystemOverlays(.hidden)
++    }
++
++    /// The shape the page is fitted to: the entry's chosen resolution,
++    /// reshaped by the window sliders (same guestSize the Wine launch
++    /// uses), so all five sliders mean the same thing in both runners.
++    private var shape: CGSize {
++        let parts = session.entry.resolution.lowercased().split(separator: "x").compactMap { Int($0) }
++        guard parts.count == 2, parts[0] > 0, parts[1] > 0 else {
++            return CGSize(width: 1280, height: 720)
++        }
++        let size = LibraryEntry.guestSize(baseWidth: parts[0], baseHeight: parts[1],
++                                          horizontal: library.displayHorizontalWindow,
++                                          vertical: library.displayVerticalWindow)
++        return CGSize(width: size.width, height: size.height)
++    }
++}
++
++/// Hosts the WKWebView and frames it with GameSurfaceLayout.rect, the same
++/// geometry as the Wine surface, so completeness/zoom behave identically.
++private struct RPGWebContainer: UIViewRepresentable {
++    let session: RPGWebSession
++    let shape: CGSize
++    let zoom: Double
++    let vertical: Double
++    let horizontal: Double
++
++    func makeUIView(context: Context) -> RPGWebHostView {
++        let host = RPGWebHostView(session: session)
++        LibraryModel.shared.webHost = host
++        host.apply(shape: shape, zoom: zoom, vertical: vertical, horizontal: horizontal)
++        return host
++    }
++
++    func updateUIView(_ host: RPGWebHostView, context: Context) {
++        host.apply(shape: shape, zoom: zoom, vertical: vertical, horizontal: horizontal)
++    }
++}
++
++final class RPGWebHostView: UIView, WKScriptMessageHandler {
++    private let session: RPGWebSession
++    private var webView: WKWebView!
++    private var shape = CGSize(width: 1280, height: 720)
++    private var zoom = 1.0, vertical = 1.0, horizontal = 1.0
++
++    init(session: RPGWebSession) {
++        self.session = session
++        super.init(frame: .zero)
++        backgroundColor = .black
++
++        let config = WKWebViewConfiguration()
++        // Persistent store: localStorage (the saves) survives app restarts.
++        config.websiteDataStore = .default()
++        config.allowsInlineMediaPlayback = true
++        config.mediaTypesRequiringUserActionForPlayback = []
++        let controller = config.userContentController
++        controller.add(self, name: "rpgSaveDump")
++        // Own scheme: XHR/fetch work without private keys, and the host
++        // gives every game a separate localStorage/IndexedDB.
++        config.setURLSchemeHandler(RPGSchemeHandler(root: session.root), forURLScheme: RPGSchemeHandler.scheme)
++        controller.addUserScript(WKUserScript(source: Self.bootstrapScript(restore: Self.loadDump(for: session.entry)),
++                                              injectionTime: .atDocumentStart,
++                                              forMainFrameOnly: true))
++
++        webView = WKWebView(frame: .zero, configuration: config)
++        webView.isOpaque = false
++        webView.backgroundColor = .black
++        webView.scrollView.isScrollEnabled = false
++        webView.scrollView.bounces = false
++        // Hardware keyboard goes to the page; no software keyboard for games.
++        addSubview(webView)
++        clipsToBounds = true
++        let address = "\(RPGSchemeHandler.scheme)://\(session.entry.id.uuidString.lowercased())/\(session.index.lastPathComponent)"
++        webView.load(URLRequest(url: URL(string: address)!))
++        LogStore.shared.log("[rpg-web] start \(session.entry.title) index=\(session.index.lastPathComponent)")
++    }
++
++    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
++
++    override func didMoveToWindow() {
++        super.didMoveToWindow()
++        if window != nil { webView.becomeFirstResponder() }
++    }
++
++    func apply(shape: CGSize, zoom: Double, vertical: Double, horizontal: Double) {
++        self.shape = shape; self.zoom = zoom; self.vertical = vertical; self.horizontal = horizontal
++        setNeedsLayout()
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        let r = GameSurfaceLayout.rect(guest: shape, bounds: bounds, mode: .fit,
++                                       zoom: CGFloat(zoom),
++                                       verticalZoom: CGFloat(vertical),
++                                       horizontalZoom: CGFloat(horizontal))
++        // Keep the page's own size fixed and scale the view: a frame change
++        // would only make MV/MZ letterbox again. Touches follow the transform.
++        let base = GameSurfaceLayout.rect(guest: shape, bounds: bounds, mode: .fit)
++        guard base.width > 0, base.height > 0 else { return }
++        webView.transform = .identity
++        webView.bounds = CGRect(origin: .zero, size: base.size)
++        webView.center = CGPoint(x: bounds.midX, y: bounds.midY)
++        webView.transform = CGAffineTransform(scaleX: r.width / base.width, y: r.height / base.height)
++    }
++
++    /// Ask the page for a final localStorage dump, then tear down. Called
++    /// by LibraryModel.endWebSession before the view goes away.
++    func finish() {
++        // Strong capture on purpose: stay alive until the last dump arrives,
++        // then drop the handler (it retains self) and unload the game.
++        webView.evaluateJavaScript("window.__rpgDumpSaves && window.__rpgDumpSaves()") { _, _ in
++            self.webView.configuration.userContentController.removeScriptMessageHandler(forName: "rpgSaveDump")
++            self.webView.loadHTMLString("", baseURL: nil)
++            self.webView.removeFromSuperview()
++        }
++    }
++
++    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
++        guard message.name == "rpgSaveDump", let body = message.body as? String else { return }
++        Self.saveDump(body, for: session.entry)
++    }
++
++    // MARK: Save dump file (Documents/rpg-web-saves/<entry-id>.json)
++
++    private static func dumpURL(for entry: LibraryEntry) -> URL {
++        let dir = LibraryModel.documents.appendingPathComponent("rpg-web-saves", isDirectory: true)
++        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
++        return dir.appendingPathComponent("\(entry.id.uuidString).json")
++    }
++
++    private static func loadDump(for entry: LibraryEntry) -> String? {
++        try? String(contentsOf: dumpURL(for: entry), encoding: .utf8)
++    }
++
++    private static func saveDump(_ body: String, for entry: LibraryEntry) {
++        try? body.write(to: dumpURL(for: entry), atomically: true, encoding: .utf8)
++    }
++
++    /// Runs before the game's scripts: restore dumped saves into
++    /// localStorage, remap WASD to arrows, dump saves periodically, and
++    /// keep the page from scrolling/zooming under touch.
++    private static func bootstrapScript(restore: String?) -> String {
++        let restoreJSON = restore.flatMap { dump -> String? in
++            // Only embed if it parses as a JSON object of strings.
++            guard let data = dump.data(using: .utf8),
++                  let obj = try? JSONSerialization.jsonObject(with: data),
++                  obj is [String: String] else { return nil }
++            return dump
++        } ?? "null"
++        return """
++        (function () {
++          try {
++            var saved = \(restoreJSON);
++            if (saved) {
++              for (var k in saved) {
++                if (localStorage.getItem(k) === null) localStorage.setItem(k, saved[k]);
++              }
++            }
++          } catch (e) {}
++          window.__rpgDumpSaves = function () {
++            try {
++              if (localStorage.length === 0) return;
++              var out = {};
++              for (var i = 0; i < localStorage.length; i++) {
++                var k = localStorage.key(i);
++                out[k] = localStorage.getItem(k);
++              }
++              window.webkit.messageHandlers.rpgSaveDump.postMessage(JSON.stringify(out));
++            } catch (e) {}
++          };
++          setInterval(window.__rpgDumpSaves, 5000);
++          document.addEventListener('visibilitychange', function () {
++            if (document.hidden) window.__rpgDumpSaves();
++          });
++          var remap = { KeyW: ['ArrowUp', 38], KeyA: ['ArrowLeft', 37],
++                        KeyS: ['ArrowDown', 40], KeyD: ['ArrowRight', 39] };
++          ['keydown', 'keyup'].forEach(function (type) {
++            window.addEventListener(type, function (e) {
++              var m = remap[e.code];
++              if (!m || e.__rpgRemapped) return;
++              e.preventDefault(); e.stopImmediatePropagation();
++              var ev = new KeyboardEvent(type, { key: m[0], code: m[0], bubbles: true, cancelable: true });
++              Object.defineProperty(ev, 'keyCode', { value: m[1] });
++              Object.defineProperty(ev, 'which', { value: m[1] });
++              ev.__rpgRemapped = true;
++              window.dispatchEvent(ev);
++              document.dispatchEvent(ev);
++            }, true);
++          });
++          var style = document.createElement('style');
++          style.textContent = 'html,body{margin:0;padding:0;background:#000;overflow:hidden;touch-action:none;}';
++          document.documentElement.appendChild(style);
++        })();
++        """
++    }
++}
++
++/// Serves the game folder as madeira-rpg://<entry-id>/<path>.
++private final class RPGSchemeHandler: NSObject, WKURLSchemeHandler {
++    static let scheme = "madeira-rpg"
++    private let root: URL
++
++    init(root: URL) { self.root = root.standardizedFileURL }
++
++    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
++        guard let url = task.request.url, let file = resolve(url.path),
++              let data = try? Data(contentsOf: file, options: .mappedIfSafe) else {
++            task.didFailWithError(URLError(.fileDoesNotExist))
++            return
++        }
++        let headers = ["Content-Type": Self.mime(file.pathExtension),
++                       "Content-Length": String(data.count),
++                       "Access-Control-Allow-Origin": "*"]
++        task.didReceive(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
++                                        headerFields: headers)!)
++        task.didReceive(data)
++        task.didFinish()
++    }
++
++    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
++
++    /// Windows games often get letter case wrong; iOS paths are case
++    /// sensitive, so match each component ignoring case. ".." is refused.
++    private func resolve(_ path: String) -> URL? {
++        var current = root
++        for part in path.split(separator: "/").map(String.init) {
++            if part == ".." { return nil }
++            var next = current.appendingPathComponent(part)
++            if !FileManager.default.fileExists(atPath: next.path) {
++                let names = (try? FileManager.default.contentsOfDirectory(atPath: current.path)) ?? []
++                guard let match = names.first(where: { $0.caseInsensitiveCompare(part) == .orderedSame }) else { return nil }
++                next = current.appendingPathComponent(match)
++            }
++            current = next
++        }
++        return current
++    }
++
++    private static func mime(_ ext: String) -> String {
++        switch ext.lowercased() {
++        case "html", "htm": return "text/html; charset=utf-8"
++        case "js": return "application/javascript; charset=utf-8"
++        case "json": return "application/json; charset=utf-8"
++        case "css": return "text/css; charset=utf-8"
++        case "wasm": return "application/wasm"
++        case "png": return "image/png"
++        case "jpg", "jpeg": return "image/jpeg"
++        case "webp": return "image/webp"
++        case "ogg": return "audio/ogg"
++        case "m4a": return "audio/mp4"
++        case "mp4": return "video/mp4"
++        case "webm": return "video/webm"
++        default: return "application/octet-stream"
++        }
++    }
++}
