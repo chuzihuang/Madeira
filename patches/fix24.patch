@@ -1,0 +1,66 @@
+diff --git a/app/Madeira/RPGWebRunner.swift b/app/Madeira/RPGWebRunner.swift
+index e58e251..6c25d4d 100644
+--- a/app/Madeira/RPGWebRunner.swift
++++ b/app/Madeira/RPGWebRunner.swift
+@@ -79,6 +79,9 @@ struct RPGWebView: View {
+     let session: RPGWebSession
+     @ObservedObject private var library = LibraryModel.shared
+     @State private var showSliders = false
++    // fix24: chrome auto-hides after a few idle seconds; tap top edge to show.
++    @State private var showChrome = true
++    @State private var hideTask: Task<Void, Never>?
+ 
+     var body: some View {
+         GeometryReader { geo in
+@@ -100,6 +103,7 @@ struct RPGWebView: View {
+                         }
+                         Button {
+                             showSliders.toggle()
++                            scheduleHide()
+                         } label: {
+                             Label("Display", systemImage: "slider.horizontal.3")
+                                 .padding(.horizontal, 10).padding(.vertical, 6)
+@@ -109,7 +113,10 @@ struct RPGWebView: View {
+                     }
+                     .foregroundStyle(.white)
+                     .padding(12)
+-                    if showSliders {
++                    .opacity(showChrome ? 1 : 0)
++                    .allowsHitTesting(showChrome)
++                    .animation(.easeInOut(duration: 0.25), value: showChrome)
++                    if showSliders && showChrome {
+                         VStack(spacing: 6) {
+                             SessionTweakSlider(title: "Zoom", value: $library.displayZoom)
+                             SessionTweakSlider(title: "Vertical completeness",
+@@ -130,14 +137,31 @@ struct RPGWebView: View {
+                     }
+                     Spacer()
+                 }
++                if !showChrome {
++                    VStack {
++                        Color.clear.frame(height: 44).contentShape(Rectangle())
++                            .onTapGesture { showChrome = true; scheduleHide() }
++                        Spacer()
++                    }
++                }
+             }
+             .frame(width: geo.size.width, height: geo.size.height)
+         }
++        .onAppear { scheduleHide() }
++        .onDisappear { hideTask?.cancel() }
+         .ignoresSafeArea()
+         .statusBarHidden(true)
+         .persistentSystemOverlays(.hidden)
+     }
+ 
++    private func scheduleHide() {
++        hideTask?.cancel()
++        hideTask = Task { @MainActor in
++            try? await Task.sleep(nanoseconds: 4_000_000_000)
++            if !Task.isCancelled && !showSliders { showChrome = false }
++        }
++    }
++
+     /// The shape the page is fitted to: the entry's chosen resolution,
+     /// reshaped by the window sliders (same guestSize the Wine launch
+     /// uses), so all five sliders mean the same thing in both runners.
