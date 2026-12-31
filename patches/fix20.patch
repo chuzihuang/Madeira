@@ -1,5 +1,5 @@
 diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
-index 2851827..4aae7c4 100644
+index 2851827f..4aae7c48 100644
 --- a/app/Madeira/ContentView.swift
 +++ b/app/Madeira/ContentView.swift
 @@ -233,14 +233,16 @@ final class MetalBackedView: UIView {
@@ -31,7 +31,7 @@ index 2851827..4aae7c4 100644
              }
              setenv("MADEIRA_EXE", "explorer.exe", 1)
 diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
-index aeae0b4..2514c55 100644
+index aeae0b42..2514c550 100644
 --- a/app/Madeira/GuestDisplay.swift
 +++ b/app/Madeira/GuestDisplay.swift
 @@ -78,14 +78,17 @@ enum GameSurfaceLayout {
@@ -61,7 +61,7 @@ index aeae0b4..2514c55 100644
          let vz = min(max(verticalZoom, 0.5), 1.33)
          let hz = min(max(horizontalZoom, 0.5), 1.33)
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
-index 23bf3fa..fecec9f 100644
+index 23bf3fa0..90f5ab3b 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
 @@ -197,14 +197,23 @@ struct LibraryEntry: Codable, Identifiable {
@@ -96,7 +96,7 @@ index 23bf3fa..fecec9f 100644
      /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
      var fpsMode = 1
      /// FEX's X87ReducedPrecision for this game: true exports 1 (reduced, fast).
-@@ -385,20 +394,80 @@ struct LibraryEntry: Codable, Identifiable {
+@@ -385,20 +394,89 @@ struct LibraryEntry: Codable, Identifiable {
          // fix18: default 100% fits the chosen aspect to the whole screen.
          min(max(displayZoom ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
      }
@@ -119,7 +119,7 @@ index 23bf3fa..fecec9f 100644
 +    /// (16:9 / 4:3 / 3:2 / 16:10 / 21:9 alike; nothing here branches
 +    /// on the ratio): guest width = picked width x horizontal
 +    /// window, guest height = picked height x vertical window, each rounded to the nearest even pixel and
-+    /// 16-aligned, clamped 640x480...2560x1440, pixels capped. Both at 100% the
++    /// 16-aligned, limits 640x480...2560x1440 and a pixel cap, widened to the picked size when it is outside them. Both at 100% the
 +    /// picked resolution is used exactly. The wider/taller guest is
 +    /// what the virtual monitor, the fix13 Unity -screen-width/height
 +    /// arguments and MADEIRA_DIRECT_WINDOW_SIZE all launch with, so
@@ -152,16 +152,27 @@ index 23bf3fa..fecec9f 100644
 +            let aligned = Int((Double(base) * factor / 16).rounded()) * 16
 +            return min(max(aligned, lo), hi)
 +        }
-+        var w = axis(baseWidth, horizontal, 640, 2560)
-+        var h = axis(baseHeight, vertical, 480, 1440)
-+        let cap = 2560 * 1440
++        // Limits never cut below (or lift above) the picked size, so a
++        // native-size pick does not jump when a slider moves by 1%.
++        var w = axis(baseWidth, horizontal, min(640, baseWidth), max(2560, baseWidth))
++        var h = axis(baseHeight, vertical, min(480, baseHeight), max(1440, baseHeight))
++        let cap = max(2560 * 1440, baseWidth * baseHeight)
 +        if w * h > cap {
-+            let scale = (Double(cap) / Double(w * h)).squareRoot()
-+            w = max(640, Int(Double(w) * scale / 16) * 16)
-+            h = max(480, Int(Double(h) * scale / 16) * 16)
++            // Shrink only what was moved; an untouched axis stays as picked.
++            if abs(vertical - 1.0) <= 0.005 {
++                w = cap / h / 16 * 16
++            } else if abs(horizontal - 1.0) <= 0.005 {
++                h = cap / w / 16 * 16
++            } else {
++                let scale = (Double(cap) / Double(w * h)).squareRoot()
++                w = Int(Double(w) * scale / 16) * 16
++                h = Int(Double(h) * scale / 16) * 16
++            }
 +        }
 +        return (w, h)
-+    }
+     }
+-    var effectiveDisplayHorizontalStretch: Double {
+-        min(max(displayHorizontalStretch ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
 +
 +    var effectiveResolution: String {
 +        let parts = resolution.lowercased().split(separator: "x").compactMap { Int($0) }
@@ -170,16 +181,8 @@ index 23bf3fa..fecec9f 100644
 +                                  horizontal: effectiveDisplayHorizontalWindow,
 +                                  vertical: effectiveDisplayVerticalWindow)
 +        return "\(size.width)x\(size.height)"
-+    }
-+
-+    /// Target guest pixels for the window sliders, e.g. "2112×1080".
-+    var windowPreview: String {
-+        effectiveResolution.replacingOccurrences(of: "x", with: "×")
      }
--    var effectiveDisplayHorizontalStretch: Double {
--        min(max(displayHorizontalStretch ?? 1.0, Self.displayZoomRange.lowerBound), Self.displayZoomRange.upperBound)
--    }
--
+ 
 -    /// fix18: the picked resolution IS the aspect preset (16:9 / 4:3 /
 -    /// 3:2 / 16:10 / 21:9 groups). It is used exactly as picked, at
 -    /// whatever size, and Zoom fits that ratio to the whole screen
@@ -187,10 +190,14 @@ index 23bf3fa..fecec9f 100644
 -    /// sliders act on the presented rect only (GameSurfaceLayout.rect),
 -    /// never on the guest size, so resolution stays exactly as picked.
 -    var effectiveResolution: String { resolution }
++    /// Target guest pixels for the window sliders, e.g. "2112×1080".
++    var windowPreview: String {
++        effectiveResolution.replacingOccurrences(of: "x", with: "×")
++    }
  
      var launchArguments: String {
          if desktop == true { return "/desktop=shell,\(effectiveResolution) C:\\windows\\system32\\services.exe" }
-@@ -1075,13 +1144,32 @@ final class LibraryModel: ObservableObject {
+@@ -1075,13 +1153,32 @@ final class LibraryModel: ObservableObject {
      @Published var displayZoom: Double = 1.0 {
          didSet { if abs(displayZoom - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "zoom") } }
      }
@@ -230,7 +237,7 @@ index 23bf3fa..fecec9f 100644
      }
      @Published var error: String? { didSet { if error != nil { preparing = nil } } }
      @Published var sessionMessage = ""
-@@ -1775,8 +1863,10 @@ final class LibraryModel: ObservableObject {
+@@ -1775,8 +1872,10 @@ final class LibraryModel: ObservableObject {
          preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", "Frame time", "RAM", "Battery"]
          displayMode = entry.displayMode
          displayZoom = entry.effectiveDisplayZoom
@@ -243,7 +250,7 @@ index 23bf3fa..fecec9f 100644
          MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
          if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
          activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
-@@ -2009,8 +2099,10 @@ final class LibraryModel: ObservableObject {
+@@ -2009,8 +2108,10 @@ final class LibraryModel: ObservableObject {
              if MadeiraConfig.flag("MADEIRA_SESSION_TOOLS") {
                  entry.display = displayMode.rawValue
                  entry.displayZoom = abs(displayZoom - 1.0) > 0.005 ? (displayZoom * 100).rounded() / 100 : nil
@@ -256,7 +263,7 @@ index 23bf3fa..fecec9f 100644
              }
              save(entry)
          }
-@@ -2034,8 +2126,10 @@ final class LibraryModel: ObservableObject {
+@@ -2034,8 +2135,10 @@ final class LibraryModel: ObservableObject {
          quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
          displayMode = .fit
          displayZoom = 1.0
@@ -269,7 +276,7 @@ index 23bf3fa..fecec9f 100644
          LogStore.shared.setDisplayActive(true)
          launching = false; launchLogs = false; LibraryKeyboard.hide()
          DockStartScreen.shared.finish()
-@@ -4053,6 +4147,55 @@ private struct LibraryPlayStyle: ButtonStyle {
+@@ -4053,6 +4156,55 @@ private struct LibraryPlayStyle: ButtonStyle {
      }
  }
  
@@ -325,7 +332,7 @@ index 23bf3fa..fecec9f 100644
  struct LibraryDetail: View {
      @State internal var entry: LibraryEntry
      var play: (LibraryEntry) -> Void
-@@ -4329,79 +4472,62 @@ struct LibraryDetail: View {
+@@ -4329,79 +4481,62 @@ struct LibraryDetail: View {
              Picker("Aspect & scaling", selection: Binding(get: { entry.displayMode.rawValue }, set: { entry.display = $0 })) {
                  ForEach(DisplayMode.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
              }
@@ -461,7 +468,7 @@ index 23bf3fa..fecec9f 100644
              }
              // Every setting here is the Desktop's too: its programs present through
              // the same path, and its launch applies them like a game's
-@@ -6155,28 +6281,26 @@ struct LibraryHUD: View {
+@@ -6155,28 +6290,26 @@ struct LibraryHUD: View {
          ScrollView {
              VStack(alignment: .leading, spacing: 18) {
                  HStack { Label("Session", systemImage: "gamecontroller.fill").font(.title2.bold()); Spacer(); Button("Done") { model.menu = false }.buttonStyle(.bordered) }
