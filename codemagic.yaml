@@ -17,7 +17,7 @@ workflows:
       - name: Build IPA
         script: |
           set -e
-          cp patches/zoom.patch patches/esc.patch patches/keys.patch patches/fix2.patch patches/perf.patch patches/fix3.patch patches/fix4.patch patches/fix5.patch patches/fix6.patch patches/fix7.patch patches/fix8.patch patches/fix9.patch patches/fix10.patch patches/fix12.patch patches/fix13.patch patches/fix14.patch patches/fix15.patch patches/fix16.patch patches/fix17.patch patches/fix18.patch patches/fix19.patch patches/fix20.patch patches/fix22.patch /tmp/
+          cp patches/zoom.patch patches/esc.patch patches/keys.patch patches/fix2.patch patches/perf.patch patches/fix3.patch patches/fix4.patch patches/fix5.patch patches/fix6.patch patches/fix7.patch patches/fix8.patch patches/fix9.patch patches/fix10.patch patches/fix12.patch patches/fix13.patch patches/fix14.patch patches/fix15.patch patches/fix16.patch patches/fix17.patch patches/fix18.patch patches/fix19.patch patches/fix20.patch patches/fix22.patch patches/fix23.patch /tmp/
           git config fetch.recurseSubmodules false
           git config submodule.recurse false
           git remote add upstream https://github.com/willfaust/Madeira.git || true
@@ -46,6 +46,7 @@ workflows:
           git apply /tmp/fix19.patch
           git apply /tmp/fix20.patch
           git apply /tmp/fix22.patch
+          git apply /tmp/fix23.patch
           git diff --stat
           brew install python@3.13 cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
           export PATH="$(brew --prefix python@3.13)/libexec/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"

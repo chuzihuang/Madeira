@@ -1,0 +1,199 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 72c02189..c2edc4ee 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -125,6 +125,57 @@ final class MetalHostView: UIView {
+     }
+ }
+ 
++/// fix23 blurred bar fill: low-rate snapshot of the presented host,
++/// stretched full-screen behind it under a blur. If Metal content does
++/// not snapshot (black), bars become dark blurred instead of pure
++/// black; device test decides. 2 fps at quarter size for heat.
++final class BlurFillView: UIView {
++    static let shared = BlurFillView()
++    private let imageView = UIImageView()
++    private var timer: Timer?
++    private init() {
++        super.init(frame: .zero)
++        isUserInteractionEnabled = false
++        backgroundColor = .black
++        imageView.contentMode = .scaleAspectFill
++        imageView.clipsToBounds = true
++        addSubview(imageView)
++        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .dark))
++        blur.frame = bounds; blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
++        addSubview(blur)
++    }
++    required init?(coder: NSCoder) { fatalError() }
++    override func layoutSubviews() { super.layoutSubviews(); imageView.frame = bounds }
++    override func didMoveToWindow() {
++        super.didMoveToWindow()
++        if window == nil { timer?.invalidate(); timer = nil }
++    }
++    /// Lives inside the SwiftUI placeholder, not the window: anything put in
++    /// the window next to the game host would cover the menu and controls.
++    func setActive(_ on: Bool, in parent: UIView) {
++        if on {
++            if superview !== parent { removeFromSuperview(); parent.insertSubview(self, at: 0) }
++            frame = parent.bounds
++            isHidden = false
++            if timer == nil {
++                timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.snap() }
++                snap()
++            }
++        } else {
++            isHidden = true; timer?.invalidate(); timer = nil
++        }
++    }
++    private func snap() {
++        let host = MetalHostView.shared
++        guard host.bounds.width > 1, host.bounds.height > 1 else { return }
++        let size = CGSize(width: max(64, host.bounds.width / 4), height: max(64, host.bounds.height / 4))
++        let renderer = UIGraphicsImageRenderer(size: size)
++        imageView.image = renderer.image { _ in
++            host.drawHierarchy(in: CGRect(origin: .zero, size: size), afterScreenUpdates: false)
++        }
++    }
++}
++
+ // SwiftUI-hosted placeholder: geometry + touch input only.
+ final class MetalBackedView: UIView {
+     private static var layerRegistered = false
+@@ -281,6 +332,7 @@ final class MetalBackedView: UIView {
+         guard let w = window else { return }
+         let r = gameRect()
+         MetalHostView.shared.frame = convert(r, to: w)
++        BlurFillView.shared.setActive(LibraryModel.shared.current != nil && LibraryModel.shared.blurFill, in: self)
+         // The desktop compositor lays the guest display out in the same rect,
+         // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
+         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index cd02df0c..7de27f50 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -214,6 +214,14 @@ struct LibraryEntry: Codable, Identifiable {
+     /// fix20 per-game horizontal completeness (0.50-1.33; nil = 1.00):
+     /// lower it to reveal left/right edges, same reset as above.
+     var displayHorizontalCompleteness: Double?
++    /// fix23 Unity lock 16:9 (nil = off):
++    /// preset/window sliders only change pixel count, guest stays 16:9
++    /// so the game never crops internally. Off = fix22 behaviour.
++    var unityLockAspect: Bool?
++    /// fix23 blurred background fill for letterbox bars (nil = off).
++    var blurFill: Bool?
++    /// fix23 Unity 4:3 window (nil = off).
++    var unityCanvasExpand: Bool?
+     /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
+     var fpsMode = 1
+     /// FEX's X87ReducedPrecision for this game: true exports 1 (reduced, fast).
+@@ -464,9 +472,30 @@ struct LibraryEntry: Codable, Identifiable {
+         return (w, h)
+     }
+ 
++    /// fix23: Unity detection shared by lock/canvas/warning.
++    var isUnityGame: Bool {
++        guard let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return false }
++        let folder = url.deletingLastPathComponent()
++        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
++        return names.contains("UnityPlayer.dll") || names.contains { $0.hasSuffix("_Data") }
++    }
++    var effectiveUnityLockAspect: Bool { unityLockAspect ?? false }
++    var effectiveBlurFill: Bool { blurFill ?? false }
++    var effectiveUnityCanvasExpand: Bool { unityCanvasExpand ?? false }
++
+     var effectiveResolution: String {
+         let parts = resolution.lowercased().split(separator: "x").compactMap { Int($0) }
+         guard parts.count == 2, parts[0] > 0, parts[1] > 0 else { return resolution }
++        // fix23: 4:3 guest (canvas switch) or locked 16:9, same pixel count.
++        // Height snaps to 4 so 960x540, 1280x720, 1920x1080 stay exact.
++        let canvas = effectiveUnityCanvasExpand, lock = effectiveUnityLockAspect
++        if (canvas || lock), isUnityGame {
++            let (aw, ah) = canvas ? (4.0, 3.0) : (16.0, 9.0)
++            let px = Double(parts[0] * parts[1]) * effectiveDisplayHorizontalWindow * effectiveDisplayVerticalWindow
++            let h = max(480, min(1440, Int(((px * ah / aw).squareRoot() / 4).rounded()) * 4))
++            let w = Int((Double(h) * aw / ah / 4).rounded()) * 4
++            return "\(w)x\(h)"
++        }
+         let size = Self.guestSize(baseWidth: parts[0], baseHeight: parts[1],
+                                   horizontal: effectiveDisplayHorizontalWindow,
+                                   vertical: effectiveDisplayVerticalWindow)
+@@ -613,11 +642,8 @@ struct LibraryEntry: Codable, Identifiable {
+         if servicesScript != nil { path = servicesScriptPath; extra = ""; batch = true }
+         // fix13: Unity window must match the guest monitor or edges are cut
+         // inside the frame (1920x1080 cropped, 960x540 complete).
+-        if !batch, servicesScript == nil, !extra.contains("-screen-width"),
+-           let exeURL = Self.hostURL(ofWindowsPath: path) {
+-            let folder = exeURL.deletingLastPathComponent()
+-            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+-            let isUnity = names.contains("UnityPlayer.dll") || names.contains { $0.hasSuffix("_Data") }
++        if !batch, servicesScript == nil, !extra.contains("-screen-width") {
++            let isUnity = isUnityGame
+             let parts = effectiveResolution.lowercased().split(separator: "x").compactMap { Int($0) }
+             if isUnity, parts.count == 2 {
+                 let unity = "-screen-width \(parts[0]) -screen-height \(parts[1]) -screen-fullscreen 0"
+@@ -1134,6 +1160,7 @@ final class LibraryModel: ObservableObject {
+         displayHorizontalWindow = entry.effectiveDisplayHorizontalWindow
+         displayVerticalCompleteness = entry.effectiveDisplayVerticalCompleteness
+         displayHorizontalCompleteness = entry.effectiveDisplayHorizontalCompleteness
++        blurFill = entry.effectiveBlurFill
+         var played = entry; played.lastPlayed = Date(); save(played)
+         webSession = RPGWebSession(entry: entry, index: index, root: root)
+     }
+@@ -1198,6 +1225,10 @@ final class LibraryModel: ObservableObject {
+     @Published var displayHorizontalCompleteness: Double = 1.0 {
+         didSet { if abs(displayHorizontalCompleteness - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "hcomplete") } }
+     }
++    /// fix23 blurred bar fill for this session.
++    @Published var blurFill = false {
++        didSet { if blurFill != oldValue { MetalBackedView.refreshDisplayMode(reason: "blurfill") } }
++    }
+     /// Target guest pixels at the session window sliders, for the menu
+     /// preview; same guestSize the next launch will use.
+     var sessionWindowPreview: String {
+@@ -1905,6 +1936,7 @@ final class LibraryModel: ObservableObject {
+         displayHorizontalWindow = entry.effectiveDisplayHorizontalWindow
+         displayVerticalCompleteness = entry.effectiveDisplayVerticalCompleteness
+         displayHorizontalCompleteness = entry.effectiveDisplayHorizontalCompleteness
++        blurFill = entry.effectiveBlurFill
+         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
+         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+@@ -2141,6 +2173,7 @@ final class LibraryModel: ObservableObject {
+                 entry.displayHorizontalWindow = abs(displayHorizontalWindow - 1.0) > 0.005 ? (displayHorizontalWindow * 100).rounded() / 100 : nil
+                 entry.displayVerticalCompleteness = abs(displayVerticalCompleteness - 1.0) > 0.005 ? (displayVerticalCompleteness * 100).rounded() / 100 : nil
+                 entry.displayHorizontalCompleteness = abs(displayHorizontalCompleteness - 1.0) > 0.005 ? (displayHorizontalCompleteness * 100).rounded() / 100 : nil
++                entry.blurFill = blurFill ? true : nil
+             }
+             save(entry)
+         }
+@@ -2168,6 +2201,7 @@ final class LibraryModel: ObservableObject {
+         displayHorizontalWindow = 1.0
+         displayVerticalCompleteness = 1.0
+         displayHorizontalCompleteness = 1.0
++        blurFill = false
+         LogStore.shared.setDisplayActive(true)
+         launching = false; launchLogs = false; LibraryKeyboard.hide()
+         DockStartScreen.shared.finish()
+@@ -4567,6 +4601,13 @@ struct LibraryDetail: View {
+                 entry.displayVerticalWindow = nil
+                 entry.displayHorizontalWindow = nil
+             }
++            // fix23 three switches, test one at a time.
++            Toggle("Unity: lock 16:9", isOn: Binding(get: { entry.effectiveUnityLockAspect }, set: { entry.unityLockAspect = $0 ? true : nil }))
++            Text("Unity only. Resolution and window sliders change size only, ratio stays 16:9 so nothing is cropped inside the game. Bars remain. Restart to apply.").font(.caption).foregroundStyle(.secondary)
++            Toggle("Blurred background fill", isOn: Binding(get: { entry.effectiveBlurFill }, set: { entry.blurFill = $0 ? true : nil }))
++            Text("Fills the black bars with a blurred copy of the picture. No crop, no distortion.").font(.caption).foregroundStyle(.secondary)
++            Toggle("Unity: 4:3 window (experimental)", isOn: Binding(get: { entry.effectiveUnityCanvasExpand }, set: { entry.unityCanvasExpand = $0 ? true : nil }))
++            Text("Unity only, restart to apply. Game window becomes 4:3 and overrides the 16:9 lock. The game may crop or show empty edges.").font(.caption).foregroundStyle(.secondary)
+             // Every setting here is the Desktop's too: its programs present through
+             // the same path, and its launch applies them like a game's
+             // (applyEnvironment, gameConfigText). check-frontend holds the parity.
+@@ -6332,6 +6373,7 @@ struct LibraryHUD: View {
+                 SessionTweakSlider(title: "Horizontal window", value: $model.displayHorizontalWindow,
+                                    preview: model.sessionWindowPreview)
+                 Text("Changes the game window size. The effect depends on the game. Restart the game to apply. Non-native ratios may be cropped by the game itself (common with Unity).").font(.caption).foregroundStyle(.secondary)
++                Toggle("Blurred background fill", isOn: $model.blurFill)
+                 Button("Reset all (100%)") {
+                     model.displayZoom = 1.0
+                     model.displayVerticalCompleteness = 1.0
