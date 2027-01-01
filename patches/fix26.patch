@@ -1,0 +1,975 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index c027e03..7f5ebd0 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -310,9 +310,22 @@ final class MetalBackedView: UIView {
+         guard LibraryModel.shared.current != nil, !LibraryModel.shared.menu else { return [command] }
+         let escape = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(escapeKey(_:)))
+         escape.wantsPriorityOverSystemBehavior = true
+-        return [command, escape]
++        // fix26: Return likewise. Space has no key command: its existing
++        // path works on device and must not change.
++        let enter = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(enterKey(_:)))
++        enter.wantsPriorityOverSystemBehavior = true
++        return [command, escape, enter]
++    }
++    // fix26: Esc/Return only ever reach the game as ordinary key taps.
++    // Never requestQuit, Alt+F4 or closing the app; what Esc does inside
++    // the game is the game's own choice. Dedup vs the raw GCKeyboard
++    // path lives in HardwareInput.postTapIfRawAbsent.
++    @objc private func escapeKey(_ sender: Any?) {
++        HardwareInput.shared.postTapIfRawAbsent(vk: 0x1B, why: "keycommand-esc")
++    }
++    @objc private func enterKey(_ sender: Any?) {
++        HardwareInput.shared.postTapIfRawAbsent(vk: 0x0D, why: "keycommand-return")
+     }
+-    @objc private func escapeKey(_ sender: Any?) {}
+     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+         if action == #selector(paste(_:)) { return HardwareInput.shared.canPaste && UIPasteboard.general.hasStrings }
+         return super.canPerformAction(action, withSender: sender)
+@@ -1410,14 +1423,23 @@ extension MetalBackedView: UIKeyInput {
+             // fix8: Magic Keyboard may deliver text without raw GCKeyboard
+             // events; top-left key arrives as ` / ~ and must act as Esc.
+             if (ch == "`" || ch == "~"), KeyRemap.mapTildeToEsc {
+-                if HardwareInput.shared.shouldSuppressText(vk: 0x1B) { continue }
++                // fix26: never deliver Esc behind the menu or in the library
++                // (the UIKeyCommand path already guards this); do not claim.
++                guard LibraryModel.shared.current != nil, !LibraryModel.shared.menu else { continue }
++                if !HardwareInput.shared.claimTapCycle(vk: 0x1B, why: "insertText-tilde") { continue }
+                 winios_post_key(0x1B, 1); winios_post_key(0x1B, 0); continue
+             }
+             guard let (rawVK, shift) = MetalBackedView.vkForChar(ch) else { continue }
+             let vk = KeyRemap.apply(letterVK: rawVK)
+             // fix25 keyboard diagnostic only: name the text-channel
+             // fate of space/return (the keys that do not advance).
+-            let suppressed = HardwareInput.shared.shouldSuppressText(vk: vk)
++            // Return/Esc share the tap-cycle arbiter with raw and
++            // UIKeyCommand; every other key (Space included) keeps the
++            // existing per-key text suppression exactly as before.
++            let suppressed = (vk == 0x0D || vk == 0x1B)
++                ? (LibraryModel.shared.current == nil || LibraryModel.shared.menu
++                    || !HardwareInput.shared.claimTapCycle(vk: vk, why: "insertText"))
++                : HardwareInput.shared.shouldSuppressText(vk: vk)
+             if vk == 0x20 || vk == 0x0D {
+                 fputs("[key-diag] insertText vk=0x\(String(vk, radix: 16)) suppressed=\(suppressed)\n", stderr)
+             }
+@@ -3007,6 +3029,8 @@ struct ContentView: View {
+     private func runWineFullSequence(profile: LibraryEntry? = nil) {
+         guard jit_check_debugged() else {
+             logStore.log("JIT not enabled. Press 'Enable JIT' first.", level: .error)
++            // Launch task cancelled before starting: that IS its completion.
++            LibraryModel.shared.launchTaskDidFinish()
+             if profile != nil { LibraryModel.shared.launchFailed() }
+             return
+         }
+@@ -3051,6 +3075,12 @@ struct ContentView: View {
+         ws_log_quiet = 1
+ 
+         DispatchQueue.global(qos: .userInitiated).async {
++            // fix26: the launch task's own completion signal. Every exit
++            // from this sequence (pool failure, Wine done, detach done)
++            // reports it; LibraryModel poll/finish trust only this, not
++            // the starting screen being dismissed, before auto-returning
++            // a session whose game process was never seen.
++            defer { DispatchQueue.main.async { LibraryModel.shared.launchTaskDidFinish() } }
+             // A library entry's launch profile (executable, arguments, x87
+             // precision, frame limit).
+             if let profile {
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 441378d..94c6ab6 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -186,13 +186,27 @@ struct PasteQueue {
+ }
+ 
+ enum KeyRemap {
+-    static var mapTildeToEsc: Bool {
+-        UserDefaults.standard.object(forKey: "mapTildeToEsc") as? Bool ?? true
+-    }
+-    static var remaps: [String: String] {
++    /// fix26 per-game remaps for the running session (LibraryEntry.keyRemaps /
++    /// mapTildeToEsc, set in LibraryModel.begin). nil = no session override,
++    /// fall back to the global defaults below (pre-fix26 behaviour).
++    static var activeRemaps: [String: String]?
++    static var activeMapTildeToEsc: Bool?
++    static var mapTildeToEsc: Bool { activeMapTildeToEsc ?? globalMapTildeToEsc }
++    /// Global (pre-fix26) config. A per-game nil inherits this; a
++    /// per-game [:] means explicitly no remaps and must NOT inherit.
++    static var globalRemaps: [String: String] {
+         UserDefaults.standard.dictionary(forKey: "keyRemaps") as? [String: String] ?? [:]
+     }
++    static var globalMapTildeToEsc: Bool {
++        UserDefaults.standard.object(forKey: "mapTildeToEsc") as? Bool ?? true
++    }
++    static var remaps: [String: String] { activeRemaps ?? globalRemaps }
++    /// The one mapping layer (fix26): called exactly once per physical
++    /// key, after HardwareInput identifies it and before syncKeys posts
++    /// the target set. Never recursive: B->K and K->X means B sends K.
++    /// Space is never a remap source or target; its path is untouched.
+     static func apply(letterVK vk: Int32) -> Int32 {
++        if vk == 0x20 { return vk }
+         guard let ch = UnicodeScalar(UInt32(vk)) else { return vk }
+         if let target = remaps[String(Character(ch))] {
+             switch target {
+@@ -201,10 +215,20 @@ enum KeyRemap {
+             case "Left": return 0x25
+             case "Right": return 0x27
+             case "Return": return 0x0D
+-            case "Space": return 0x20
++            case "Space": return vk   // legacy config: never remap to Space (and never to 'S')
++            case "Esc": return 0x1B
+             case "Ctrl": return 0x11
++            case "Shift": return 0x10
++            case "Alt": return 0x12
++            case "Tab": return 0x09
+             default:
+-                if let t = target.unicodeScalars.first { return Int32(t.value) }
++                if target.hasPrefix("F"), let n = Int(target.dropFirst()), (1...12).contains(n) {
++                    return Int32(0x70 + n - 1)   // VK_F1...VK_F12
++                }
++                // Only a valid single letter A-Z is a target; anything
++                // else in an old/corrupt config leaves the key alone.
++                if target.count == 1, let t = target.unicodeScalars.first,
++                   (0x41...0x5A).contains(t.value) { return Int32(t.value) }
+             }
+         }
+         return vk
+@@ -217,7 +241,10 @@ enum HardwareKeyMap {
+     /// as the HID table is, so a gap is visible as a gap.
+     static func vk(forHIDUsage u: Int) -> Int32? {
+         if (u == 0x35 || u == 0x32) && KeyRemap.mapTildeToEsc { return 0x1B }
+-        if (0x04...0x1D).contains(u) { return KeyRemap.apply(letterVK: Int32(0x41 + (u - 0x04))) }
++        // Letters return their SOURCE vk; KeyRemap.apply maps once in
++        // HardwareInput.key/syncKeys, so B->K plus physical K share one
++        // target in the posted set without premature release.
++        if (0x04...0x1D).contains(u) { return Int32(0x41 + (u - 0x04)) }
+         switch u {
+         // 0x04-0x1D: a-z. HID is alphabetical, VK_A..VK_Z is 0x41..0x5A.
+         case 0x04...0x1D: return Int32(0x41 + (u - 0x04))
+@@ -840,6 +867,75 @@ final class HardwareInput: ObservableObject {
+         guard let at = lastRawPress[vk] else { return false }
+         return Date().timeIntervalSince(at) < 0.35
+     }
++    /// fix26: Return/Esc taps synthesised by the UIKeyCommand path
++    /// (ContentView) when the raw GCKeyboard path did not deliver them.
++    /// Space is never synthesised: its existing path works and is untouched.
++    /// One physical press cycle per Return/Esc TARGET, arbitrated across
++    /// the three paths that can report it (raw GCKeyboard, UIKeyCommand,
++    /// insertText). Keyed by the mapped target, so B remapped to Return
++    /// and physical Return share one cycle; the physical source keys are
++    /// kept in heldSources/postedSources. The first path to actually
++    /// deliver claims the cycle; the others are duplicates of the SAME
++    /// press. A raw press that was focus-gated off delivered nothing, so
++    /// it does NOT own the cycle: a synthetic/text tap may still claim
++    /// and deliver. After the last source releases, a short tombstone
++    /// (releasedAt) stops a late UIKeyCommand/insertText duplicate of
++    /// that same press, while a new raw physical press starts a new
++    /// cycle immediately and is never swallowed by the tombstone.
++    private struct TapCycle {
++        var deliveredAt: Date? = nil   // set only when a path actually delivers
++        var heldSources: Set<Int32> = []
++        var postedSources: Set<Int32> = []
++        var deliveredByTap = false
++        var releasedAt: Date? = nil
++    }
++    private var tapCycles: [Int32: TapCycle] = [:]
++    /// fix26: source+target recorded at press time, keyed by the physical
++    /// HID usage (code.rawValue), NOT by VK. If the user edits a remap
++    /// while holding the key (B->Return, open the menu, change to K,
++    /// release B), the release must still resolve to the OLD target:
++    /// resolving by the new map would strand the old Return cycle's
++    /// postedSources and swallow every later Return tap. HID keying also
++    /// covers the top-left key: it reaches here already converted to Esc
++    /// while mapTildeToEsc is on, so toggling that mapping off mid-hold
++    /// would make the release arrive as `~`, miss a VK-keyed record, and
++    /// leave Esc stuck down / suppressed. The HID never changes.
++    private struct PressRecord { var source: Int32; var target: Int32 }
++    private var pressTargets: [Int: PressRecord] = [:]
++    /// Target recorded for a held source VK (syncKeys/rawHeld iterate VKs).
++    private func recordedTarget(forSource vk: Int32) -> Int32? {
++        pressTargets.values.first { $0.source == vk }?.target
++    }
++    private static let tapPairingWindow: TimeInterval = 0.08
++    /// Claim the cycle for a synthetic (UIKeyCommand) or text tap.
++    /// `vk` is the mapped target (Return/Esc). Returns true exactly
++    /// once per physical press.
++    func claimTapCycle(vk: Int32, why: String) -> Bool {
++        if var cycle = tapCycles[vk] {
++            if !cycle.postedSources.isEmpty { return false }   // raw path delivered this hold
++            if cycle.deliveredByTap, !cycle.heldSources.isEmpty { return false }
++            if let delivered = cycle.deliveredAt,
++               Date().timeIntervalSince(delivered) < Self.tapPairingWindow { return false }
++            if let released = cycle.releasedAt,
++               Date().timeIntervalSince(released) < Self.tapPairingWindow { return false }
++            cycle.deliveredAt = Date(); cycle.deliveredByTap = true; cycle.releasedAt = nil
++            tapCycles[vk] = cycle
++        } else {
++            tapCycles[vk] = TapCycle(deliveredAt: Date(), deliveredByTap: true)   // this tap delivers
++        }
++        log("key-diag tap vk=0x\(String(vk, radix: 16)) why=\(why) claimed")
++        return true
++    }
++    func postTapIfRawAbsent(vk: Int32, why: String) {
++        guard LibraryModel.shared.current != nil, !LibraryModel.shared.menu else { return }
++        let claimed = claimTapCycle(vk: vk, why: why)
++        log("key-diag synthetic vk=0x\(String(vk, radix: 16)) why=\(why) focused=\(keyboardFocused) claimed=\(claimed)")
++        guard claimed else { return }
++        winios_post_key(vk, 1); winios_post_key(vk, 0)
++    }
++    /// fix26 exit cleanup: release every held key/button so nothing stays
++    /// down in the guest after returning to the library.
++    func releaseAllForExit() { releaseAll("exit to library") }
+     private var pasteText = PasteQueue()
+     private var pasteTimer: Timer?
+     private var pasteInterval = 0.01
+@@ -1047,7 +1143,7 @@ final class HardwareInput: ObservableObject {
+     /// Post an up for everything the program was told is held.
+     private func releaseAll(_ why: String) {
+         cancelPaste()
+-        rawHeldVKs.removeAll(); lastRawPress.removeAll()   // fix14: no stuck text suppression
++        rawHeldVKs.removeAll(); lastRawPress.removeAll(); tapCycles.removeAll(); pressTargets.removeAll()   // fix14/26: no stuck suppression or tap cycle
+         deferredCommands.removeAll()
+         let had = keysPosted.down.count + buttonsPosted.down.count
+         keys.focusLost()
+@@ -1109,7 +1205,20 @@ final class HardwareInput: ObservableObject {
+         }
+         if keyboard != keyboardFocused {
+             keyboardFocused = keyboard
+-            if !keyboard { keys.focusLost(); deferredCommands.removeAll(); cancelPaste(); rawHeldVKs.removeAll(); lastRawPress.removeAll() }   // fix14
++            if !keyboard {
++                keys.focusLost(); deferredCommands.removeAll(); cancelPaste(); rawHeldVKs.removeAll(); lastRawPress.removeAll()
++                // fix26: keep cycles whose source is still physically held AND
++                // cycles still inside their dedup window (delivered/released
++                // <80ms ago, heldSources already empty): dropping the latter
++                // let a UIKeyCommand duplicate arriving after the focus flap
++                // re-deliver Return/Esc. detach/releaseAll clear everything.
++                let now = Date()
++                tapCycles = tapCycles.filter { _, cycle in
++                    !cycle.heldSources.isEmpty || !cycle.postedSources.isEmpty
++                        || (cycle.deliveredAt.map { now.timeIntervalSince($0) < Self.tapPairingWindow } ?? false)
++                        || (cycle.releasedAt.map { now.timeIntervalSince($0) < Self.tapPairingWindow } ?? false)
++                }
++            }   // fix14/26
+             syncKeys()
+             log("keyboard focus: \(keyboard ? "program" : "elsewhere") (\(why))")
+         }
+@@ -1218,7 +1327,7 @@ final class HardwareInput: ObservableObject {
+ 
+     private func detachKeyboard() {
+         cancelPaste()
+-        rawHeldVKs.removeAll(); lastRawPress.removeAll()   // fix14
++        rawHeldVKs.removeAll(); lastRawPress.removeAll(); tapCycles.removeAll(); pressTargets.removeAll()   // fix14/26
+         deferredCommands.removeAll()
+         // A key held while the keyboard's battery dies never sends its up.
+         keys.reset()
+@@ -1240,25 +1349,82 @@ final class HardwareInput: ObservableObject {
+         // Magic Keyboard top-left (~) maps to VK_ESCAPE in HardwareKeyMap
+         // (mapTildeToEsc) and travels the ORIGINAL gated path below: the
+         // fix3/fix4 direct-post path broke a keyboard that worked stock.
+-        guard let vk = HardwareKeyMap.vk(forHIDUsage: code.rawValue) else {
++        guard var vk = HardwareKeyMap.vk(forHIDUsage: code.rawValue) else {
+             // An unmapped key is a key the program did not receive; the usage
+             // number names it exactly.
+             if pressed { log("unmapped HID usage 0x\(String(code.rawValue, radix: 16))") }
+             return
+         }
+         refreshFocus("key")
++        // fix26 tap-cycle arbitration by MAPPED target: B->Return and
++        // physical Return are one cycle (source kept separately). If a
++        // synthetic/text tap just claimed this press, the raw event is
++        // the same physical press: track its hold/release, post nothing.
++        // A raw press after a release tombstone is a NEW press: it
++        // starts a fresh cycle at once, tombstone notwithstanding.
++        // Press: resolve and RECORD the target. Release: use the target
++        // recorded at press time, never the current map (see pressTargets).
++        let mappedTarget: Int32
++        if pressed {
++            mappedTarget = KeyRemap.apply(letterVK: vk)
++            pressTargets[code.rawValue] = PressRecord(source: vk, target: mappedTarget)
++        } else if let record = pressTargets.removeValue(forKey: code.rawValue) {
++            // Release resolves exactly as the press did, even if the
++            // remap or the top-left->Esc mapping changed mid-hold.
++            vk = record.source
++            mappedTarget = record.target
++        } else {
++            mappedTarget = KeyRemap.apply(letterVK: vk)
++        }
++        if mappedTarget == 0x0D || mappedTarget == 0x1B {
++            if pressed {
++                if var cycle = tapCycles[mappedTarget], cycle.deliveredByTap,
++                   cycle.postedSources.isEmpty, cycle.releasedAt == nil,
++                   let delivered = cycle.deliveredAt,
++                   Date().timeIntervalSince(delivered) < Self.tapPairingWindow {
++                    cycle.heldSources.insert(vk); tapCycles[mappedTarget] = cycle
++                    log("key-diag raw vk=0x\(String(vk, radix: 16)) target=0x\(String(mappedTarget, radix: 16)) hid=0x\(String(code.rawValue, radix: 16)) duplicate-of-tap skipped")
++                    return
++                }
++                var cycle = tapCycles[mappedTarget] ?? TapCycle()
++                if cycle.releasedAt != nil {   // new physical press after tombstone
++                    cycle = TapCycle()
++                }
++                cycle.heldSources.insert(vk)
++                // Only a raw press that will actually be posted owns the
++                // cycle; focus-gated raw leaves the tap paths free.
++                if keyboardFocused { cycle.postedSources.insert(vk); cycle.deliveredAt = Date() }
++                tapCycles[mappedTarget] = cycle
++            } else if var cycle = tapCycles[mappedTarget], cycle.heldSources.contains(vk) {
++                cycle.heldSources.remove(vk); cycle.postedSources.remove(vk)
++                if cycle.heldSources.isEmpty, cycle.deliveredAt != nil {
++                    cycle.releasedAt = Date()   // tombstone only after a real delivery
++                }
++                if cycle.heldSources.isEmpty, cycle.deliveredAt == nil {
++                    tapCycles[mappedTarget] = nil   // never delivered: no dedup window
++                } else {
++                    tapCycles[mappedTarget] = cycle
++                }
++                // No early return: fall through so keys.release(vk) below
++                // always pairs with the keys.press on the way down, even
++                // when this source was focus-gated and never posted.
++                // syncKeys posts an up only for targets actually down.
++            }
++        }
+         // fix14: only dedup the text channel when the raw key actually
+         // reaches the game (keyboardFocused). fix12 recorded every raw
+         // press, so when the raw path was focus-gated off, BOTH paths were
+         // dead and even Space stopped working. Unfocused: leave the text
+         // channel (insertText) free to deliver the key, Space included.
++        let mappedVK = mappedTarget
+         if pressed, keyboardFocused {
+-            rawHeldVKs.insert(vk); rawHeldVKs.insert(KeyRemap.apply(letterVK: vk))
+-            lastRawPress[vk] = Date(); lastRawPress[KeyRemap.apply(letterVK: vk)] = Date()
+-        } else {
+-            rawHeldVKs.remove(vk); rawHeldVKs.remove(KeyRemap.apply(letterVK: vk))
+-            if pressed { lastRawPress[vk] = nil; lastRawPress[KeyRemap.apply(letterVK: vk)] = nil }
++            lastRawPress[vk] = Date(); lastRawPress[mappedVK] = Date()
++        } else if pressed {
++            lastRawPress[vk] = nil; lastRawPress[mappedVK] = nil
+         }
++        // rawHeldVKs is recomputed below from every still-held SOURCE
++        // key, so releasing B (B->K) cannot drop K while physical K is
++        // still held (shared-target state stayed consistent).
+         if pressed {
+             if keyLogSession != LibraryModel.shared.current {
+                 keyLogSession = LibraryModel.shared.current
+@@ -1276,6 +1442,15 @@ final class HardwareInput: ObservableObject {
+             winios_post_key(vk, 1); winios_post_key(vk, 0)
+         }
+         if pressed { keys.press(vk, focused: keyboardFocused) } else { keys.release(vk) }
++        // Recompute the held set from source keys still physically down:
++        // sources plus their mapped targets, only while focused delivery
++        // is live. Shared targets survive until the last source releases.
++        // Only sources actually delivered (wanted = physical minus blocked):
++        // a key pressed while unfocused and still held after focus returns
++        // was never posted, so it must not suppress its text channel.
++        rawHeldVKs = keyboardFocused
++            ? Set(keys.wanted(focused: true).flatMap { [$0, recordedTarget(forSource: $0) ?? KeyRemap.apply(letterVK: $0)] })
++            : []
+         if pressed, keyboardFocused, isCommand, keys.physical.isSubset(of: [0x5B, 0x5C]) {
+             deferredCommands.insert(vk)
+         }
+@@ -1308,16 +1483,22 @@ final class HardwareInput: ObservableObject {
+             return
+         }
+         syncKeys()
+-        // fix25 keyboard diagnostic only: space/return fate on the
++        // fix25/26 keyboard diagnostic: space/return/esc fate on the
+         // raw path (posted = in the down set syncKeys just sent).
+-        if vk == 0x20 || vk == 0x0D {
+-            log("key-diag vk=0x\(String(vk, radix: 16)) pressed=\(pressed) focused=\(keyboardFocused) posted=\(keysPosted.down.contains(vk))")
++        if vk == 0x20 || vk == 0x0D || vk == 0x1B {
++            log("key-diag vk=0x\(String(vk, radix: 16)) mapped=0x\(String(mappedVK, radix: 16)) hid=0x\(String(code.rawValue, radix: 16)) pressed=\(pressed) focused=\(keyboardFocused) posted=\(keysPosted.down.contains(mappedVK)) window=\(MetalBackedView.keyboardTarget?.window != nil)")
+         }
+         startTicker()
+     }
+ 
+     private func syncKeys() {
+-        let edges = keysPosted.update(keys.wanted(focused: keyboardFocused).subtracting(deferredCommands))
++        // Map each held SOURCE key once; the target set diff means two
++        // sources sharing a target (B->K and physical K) post one down
++        // and release only when both are up. No stuck/premature keys.
++        let targets = Set(keys.wanted(focused: keyboardFocused)
++            .subtracting(deferredCommands)
++            .map { recordedTarget(forSource: $0) ?? KeyRemap.apply(letterVK: $0) })
++        let edges = keysPosted.update(targets)
+         for vk in edges.up { winios_post_key(vk, 0) }
+         for vk in edges.down { winios_post_key(vk, 1) }
+     }
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 3fad9ba..182142c 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -242,6 +242,12 @@ struct LibraryEntry: Codable, Identifiable {
+     var originalLaunchArgs: Bool?
+     var originalWindowSize: Bool?
+     var originalDisplayPath: Bool?
++    /// fix26 per-game key remaps ("B" -> "K", "W" -> "Up", ...; nil =
++    /// global defaults). Edited in Controls > Key remapping; applied to
++    /// the session in begin() via KeyRemap.activeRemaps.
++    var keyRemaps: [String: String]?
++    /// fix26 per-game top-left ~ -> Esc (nil = global default, on).
++    var mapTildeToEsc: Bool?
+     /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
+     var fpsMode = 1
+     /// FEX's X87ReducedPrecision for this game: true exports 1 (reduced, fast).
+@@ -1203,6 +1209,8 @@ final class LibraryModel: ObservableObject {
+         originalScaling = entry.effectiveOriginalScaling
+         originalLaunchArgs = entry.effectiveOriginalLaunchArgs
+         originalWindowSize = entry.effectiveOriginalWindowSize
++        KeyRemap.activeRemaps = entry.keyRemaps
++        KeyRemap.activeMapTildeToEsc = entry.mapTildeToEsc
+         var played = entry; played.lastPlayed = Date(); save(played)
+         webSession = RPGWebSession(entry: entry, index: index, root: root)
+     }
+@@ -1226,6 +1234,8 @@ final class LibraryModel: ObservableObject {
+         }
+         webSession = nil
+         webHost = nil
++        KeyRemap.activeRemaps = nil
++        KeyRemap.activeMapTildeToEsc = nil
+     }
+     @Published var menu = false
+     @Published var performance = false
+@@ -1326,6 +1336,13 @@ final class LibraryModel: ObservableObject {
+     @Published var dockGameEnded = false
+     private var dockGameEndedAt: Date?
+     private var quitRequestedAt: Date?
++    /// fix26 exit phase, logged as [exit] transitions. The library is
++    /// only shown again from finish(), after the game process and
++    /// wineserver are really gone; a timeout stays in the session and
++    /// says so instead of fake-returning over a still-running game.
++    private(set) var exitPhase = "running" {
++        didSet { if exitPhase != oldValue { fputs("[exit] \(oldValue) -> \(exitPhase)\n", stderr) } }
++    }
+     @Published var launching = false
+     @Published var overlayFields = ["FPS", "Frame time", "RAM", "Battery"]
+     private var launchPresent: UInt64 = 0
+@@ -1342,6 +1359,22 @@ final class LibraryModel: ObservableObject {
+     var blocksGameplayTouch: Bool { preparing != nil || (current != nil && (menu || launching)) }
+     private var timer: Timer?
+     private var sawProcess = false
++    /// The real launch task (ContentView.runWineFullSequence's async
++    /// sequence) has finished or was cancelled before starting. Set ONLY
++    /// by launchTaskDidFinish() from that task's own completion: showing
++    /// the game view or a close request proves nothing about the launch
++    /// thread, which may still start Wine afterwards. Poll may
++    /// auto-return without having seen the game process only once this
++    /// is true, never mid-launch.
++    private var launchTaskFinished = false
++    /// launchFailed() fired but finish() was refused (task/process still
++    /// alive); poll returns to the library once both are really done.
++    private var launchFailurePending = false
++    func launchTaskDidFinish() {
++        launchTaskFinished = true
++        fputs("[exit] launch task finished (sawProcess=\(sawProcess))\n", stderr)
++    }
++    private var exitWaitLogged = false   // [exit] waiting line once per close request, not every poll
+     // Why a session ended by itself (not Quit): the program the app launched
+     // exited with a Windows error (wine_crash_exit_status, WineProcessBridge.m).
+     // MADEIRA_EXIT_REPORT=0 returns to the library without a message.
+@@ -2018,6 +2051,8 @@ final class LibraryModel: ObservableObject {
+         originalWindowSize = entry.effectiveOriginalWindowSize
+         launchOriginalLaunchArgs = originalLaunchArgs
+         launchOriginalWindowSize = originalWindowSize
++        KeyRemap.activeRemaps = entry.keyRemaps
++        KeyRemap.activeMapTildeToEsc = entry.mapTildeToEsc
+         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
+         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+@@ -2056,7 +2091,7 @@ final class LibraryModel: ObservableObject {
+         if remember { var played = entry; played.lastPlayed = Date(); save(played) }
+         launchDismissLogged = false
+         DockStartScreen.shared.begin(dock, at: launchStarted)
+-        sawProcess = false
++        sawProcess = false; launchTaskFinished = false; launchFailurePending = false; exitPhase = "running"; exitWaitLogged = false
+         timer?.invalidate()
+         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
+     }
+@@ -2086,10 +2121,38 @@ final class LibraryModel: ObservableObject {
+                 if self?.sessionMessage == words { self?.sessionMessage = "" }
+             }
+         }
+-        if wine_process_is_running() != 0 {
++        // fix26: exitPhase participates in the decision. The library is
++        // shown only after BOTH the game process and wineserver are
++        // confirmed gone; while either lives we stay in the session.
++        let gameAlive = wine_process_is_running() != 0
++        let serverAlive = wineserver_is_running() != 0
++        if gameAlive {
+             sawProcess = true
+             if sessionMessage == "Starting…" { sessionMessage = "" }
+-        } else if sawProcess && wineserver_is_running() == 0 { finish() }
++        } else if !serverAlive && (sawProcess || launchTaskFinished) {
++            // Timeout state keeps being polled: once wineserver finally
++            // dies after a refused finish(), this returns to the library
++            // on its own instead of waiting forever. Without sawProcess,
++            // only the launch task's own completion (launchTaskFinished)
++            // proves startup is over: !launching/showGameView does not,
++            // the thread could still start Wine after a fake return.
++            // launchTaskFinished alone suffices (no failure/close request
++            // needed): a game that started and exited between two polls
++            // was never seen, but the task running Wine to completion
++            // plus both processes gone means the session is really over.
++            if exitPhase == "close-requested" || exitPhase == "timeout-still-running" {
++                fputs("[exit] process and wineserver confirmed gone; returning to library\n", stderr)
++            }
++            finish()
++        } else if serverAlive
++                    && (exitPhase == "close-requested" || exitPhase == "timeout-still-running") {
++            // sawProcess=false does not skip this: a wineserver left by a
++            // half-started session still blocks the library return.
++            if !exitWaitLogged {
++                exitWaitLogged = true
++                fputs("[exit] game process gone but wineserver still running (sawProcess=\(sawProcess)); staying in session\n", stderr)
++            }
++        }
+         // Never fake-return to the library while the game still runs:
+         // that left sound playing and "A session is already running"
+         // blocking the next game. finish() above only fires once the
+@@ -2099,8 +2162,9 @@ final class LibraryModel: ObservableObject {
+         if current != nil, !forceCloseOffered, let asked = quitRequestedAt,
+            Date().timeIntervalSince(asked) > Self.forceCloseAfter {
+             forceCloseOffered = true
++            exitPhase = "timeout-still-running"
+             menu = true
+-            sessionMessage = L("The game did not close. Open the menu to force-close Madeira.")
++            sessionMessage = L("The game did not close, so you are still in it. Open the menu to force-close Madeira.")
+             fputs("[frontend] still running \(Int(Self.forceCloseAfter)) s after the close request; force close offered\n", stderr)
+         }
+         if current != nil, dockGameEndedAt == nil, !launching, DockStartScreen.shared.active,
+@@ -2126,7 +2190,12 @@ final class LibraryModel: ObservableObject {
+     /// offers Enable JIT instead of only reporting.
+     func launchFailed(_ reason: String? = nil, offerJIT: Bool = false) {
+         guard current != nil && !sawProcess else { return }
+-        finish()
++        launchFailurePending = true   // poll finishes once task+server are really done
++        // Startup failure is handled separately from a normal exit, but
++        // it still may not fake-return over a live process/wineserver:
++        // finish() refuses then, and the error below is shown in-session
++        // with force-close offered.
++        _ = finish()
+         if offerJIT, let reason { jitNotice = reason }
+         else { error = reason ?? L("The session could not start. Check the diagnostic log and JIT status.") }
+     }
+@@ -2134,6 +2203,8 @@ final class LibraryModel: ObservableObject {
+     /// removal of a scrolling view with live content could leave the starting
+     /// screen up (and unresponsive) while the game was already presenting.
+     func showGameView(reason: String = "button") {
++        // NOT launchTaskFinished: dismissing the starting screen does not
++        // prove the launch thread ended (it may still start Wine).
+         if launching && !launchDismissLogged {
+             launchDismissLogged = true
+             fputs("[launch-view] dismissed reason=\(reason) logs=\(launchLogs ? 1 : 0)\n", stderr)
+@@ -2182,7 +2253,12 @@ final class LibraryModel: ObservableObject {
+         menu = true
+     }
+     func requestQuit() {
++        // NOT launchTaskFinished: a close request during startup does not cancel
++        // the launch thread; poll must not finish() before Wine even starts
++        // (that would fake-return and the game would start in the library).
++        exitWaitLogged = false
+         LibraryKeyboard.hide()
++        exitPhase = "close-requested"
+         quitRequested = true
+         if quitRequestedAt == nil { quitRequestedAt = Date() }
+         // Ask the application to close (Alt+F4) through the normal input queue,
+@@ -2201,7 +2277,10 @@ final class LibraryModel: ObservableObject {
+     /// launch then asks for an app restart, as one session per run is
+     /// already the rule).
+     func closeGameToLibrary() {
++        // NOT launchTaskFinished: see requestQuit (startup may still be in flight).
++        exitWaitLogged = false
+         LibraryKeyboard.hide()
++        exitPhase = "close-requested"
+         saveCurrentProfile()
+         LibraryFileWriter.drain()
+         UserDefaults.standard.synchronize()
+@@ -2266,7 +2345,41 @@ final class LibraryModel: ObservableObject {
+             save(entry)
+         }
+     }
+-    private func finish() {
++    @discardableResult
++    private func finish() -> Bool {
++        // fix26 hard guard: never return to the library while the game
++        // process or wineserver is still alive (fake return left sound
++        // playing and blocked the next game). sawProcess=false does NOT
++        // skip the check: a half-started session can leave a wineserver
++        // up. Stay in the session, say so, offer force-close instead.
++        if !sawProcess && !launchTaskFinished {
++            // Startup still in flight and no game process seen yet: the
++            // launch thread may still start Wine, so returning now would
++            // fake-return and the game would start in the library. Stay;
++            // poll finishes once the task completes (close/failure path).
++            if exitPhase == "close-requested" || launchFailurePending {
++                exitPhase = "timeout-still-running"
++                forceCloseOffered = true
++                menu = true
++                sessionMessage = L("The game has not closed yet, so you are still in it. Open the menu to force-close Madeira.")
++            }
++            fputs("[exit] finish() refused: launch task still running, no process seen\n", stderr)
++            return false
++        }
++        if wine_process_is_running() != 0 || wineserver_is_running() != 0 {
++            exitPhase = "timeout-still-running"
++            forceCloseOffered = true
++            menu = true
++            sessionMessage = L("The game has not closed yet, so you are still in it. Open the menu to force-close Madeira.")
++            fputs("[exit] finish() refused: game=\(wine_process_is_running()) wineserver=\(wineserver_is_running()) still running\n", stderr)
++            return false
++        }
++        // Release held input and per-game key remaps before the library
++        // shows again; never mute or hide a still-running game.
++        exitPhase = "finished"
++        HardwareInput.shared.releaseAllForExit()
++        KeyRemap.activeRemaps = nil
++        KeyRemap.activeMapTildeToEsc = nil
+         if sawProcess, let next = steamRunRequest() { restartNotice = next }
+         else if sawProcess, let report = exitReport() { error = report }
+         timer?.invalidate(); timer = nil
+@@ -2283,6 +2396,7 @@ final class LibraryModel: ObservableObject {
+         if ControlPresetsModel.enabled { controls.layoutID = savedLayout }
+         current = nil; activeEntry = nil; menu = false; sessionMessage = ""
+         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
++        exitPhase = "running"
+         displayMode = .fit
+         displayZoom = 1.0
+         displayVerticalWindow = 1.0
+@@ -2305,6 +2419,7 @@ final class LibraryModel: ObservableObject {
+         ThermalPacing.shared.end()
+         fputs("[frontend] returned to library\n", stderr)
+         LogSummary.writeLater(from: LogStore.shared.logURL, source: "madeira-log.txt (this session)")
++        return true
+     }
+ }
+ 
+@@ -2730,14 +2845,41 @@ enum SteamCatalog {
+     static func hero(_ id: Int) -> URL? { URL(string: "https://cdn.cloudflare.steamstatic.com/steam/apps/\(id)/library_hero.jpg") }
+ }
+ 
++/// fix26 cover placeholder: a stable per-game colour, the title's first
++/// character and the title itself, so games without artwork (or with a
++/// broken/undownloaded cover) are still distinguishable. Never plain
++/// black. Colour is hashed from the title, so it is the same every run.
++enum CoverPlaceholder {
++    static func hue(for title: String) -> Double {
++        var hash: UInt64 = 1469598103934665603
++        for byte in title.utf8 { hash = (hash ^ UInt64(byte)) &* 1099511628211 }
++        return Double(hash % 360) / 360.0
++    }
++    static func initial(for title: String) -> String {
++        String(title.trimmingCharacters(in: .whitespaces).first.map(String.init) ?? "?")
++    }
++}
++
+ struct LibraryArtwork: View {
+     let entry: LibraryEntry
+     var backdrop = false
+     var body: some View {
+         GeometryReader { geometry in
+         ZStack {
+-            Color(uiColor: .secondarySystemFill)
+-            Image(systemName: entry.desktop == true ? "desktopcomputer" : "gamecontroller.fill").font(.largeTitle).foregroundStyle(.secondary)
++            LinearGradient(colors: [Color(hue: CoverPlaceholder.hue(for: entry.title), saturation: 0.55, brightness: 0.45),
++                                    Color(hue: CoverPlaceholder.hue(for: entry.title), saturation: 0.65, brightness: 0.25)],
++                           startPoint: .topLeading, endPoint: .bottomTrailing)
++            VStack(spacing: 4) {
++                Text(CoverPlaceholder.initial(for: entry.title))
++                    .font(.system(size: max(20, geometry.size.width * 0.34), weight: .bold))
++                    .foregroundStyle(.white.opacity(0.92))
++                if geometry.size.width >= 70 {
++                    Text(entry.title).font(.caption.weight(.semibold))
++                        .foregroundStyle(.white.opacity(0.92))
++                        .multilineTextAlignment(.center).lineLimit(3)
++                        .padding(.horizontal, 6)
++                }
++            }
+             if let name = entry.coverFile,
+                let image = UIImage(contentsOfFile: LibraryModel.documents.appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path) {
+                 Image(uiImage: image).resizable().scaledToFill()
+@@ -4792,7 +4934,7 @@ struct LibraryDetail: View {
+ 
+     @ViewBuilder private var controlsPage: some View {
+         Section("On screen") {
+-            KeyRemapSettings()
++            KeyRemapSettings(remaps: $entry.keyRemaps, mapTildeToEsc: $entry.mapTildeToEsc)
+             if GamepadInput.keyboardMouseAvailable {
+                 ControllerModeChoice(mode: $entry.controllerMode)
+                 if entry.controllerMode == "dinput" {
+@@ -6125,29 +6267,125 @@ struct LibraryFloatingItem: View {
+ /// Everything the library draws over a running session: the starting screen,
+ /// the menu button, the performance overlay, live logs and the in-game menu.
+ /// It lives in TouchControlsOverlay's window, which is above the game surface.
++/// fix26 per-game key remapping: common keys only, picked from a list
++/// (no arbitrary key capture). Saved on the entry; in a session the
++/// change also updates KeyRemap.active* so it applies at once. Space
++/// itself is never remapped: its delivery path is the working one.
+ struct KeyRemapSettings: View {
+-    @AppStorage("mapTildeToEsc") private var mapTildeToEsc = true
+-    @State private var remaps: [String: String] = KeyRemap.remaps
+-    private let targets = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z","Up","Down","Left","Right","Return","Space","Ctrl"]
++    @Binding var remaps: [String: String]?
++    @Binding var mapTildeToEsc: Bool?
++    var onChange: () -> Void = {}
++    private let keys = ["W", "A", "S", "D", "B", "X", "K", "Z", "E", "Q", "F", "R", "C", "V"]
++    // Space is deliberately absent: never a remap target (GPT review).
++    private let targets = ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z","Up","Down","Left","Right","Return","Esc","Ctrl","Shift","Alt","Tab","F1","F2","F3","F4","F5","F6","F7","F8","F9","F10","F11","F12"]
++    /// A target another key already uses: shared targets are allowed,
++    /// but only after this prompt (conflict table: override = confirm).
++    @State private var pendingConflict: (key: String, value: String, other: String)?
++    @State private var pendingWASD = false
++    /// Effective config, exactly what the runtime uses: nil inherits
++    /// the global config, [:] is explicitly no remaps. The UI reads
++    /// this, never the raw optional, so shown == effective.
++    private var effective: [String: String] { remaps ?? KeyRemap.globalRemaps }
+     var body: some View {
+-        Toggle("Map ~ to Esc", isOn: $mapTildeToEsc)
+-        Text("On: the top-left ~ key acts as Esc. Off: it types ` and ~ again.")
++        Toggle("Map top-left ~ to Esc", isOn: Binding(
++            get: { mapTildeToEsc ?? KeyRemap.globalMapTildeToEsc },
++            set: { mapTildeToEsc = $0; onChange() }))
++        Text("On: the top-left ~ key acts as Esc (Magic Keyboard has no Esc row). Off: it types ` and ~ again. Saved per game.")
+             .font(.caption).foregroundStyle(.secondary)
+-        DisclosureGroup("Key remapping") {
+-        ForEach(["W","A","S","D","B","X","K"], id: \.self) { key in
+-            Picker("Key \(key) acts as", selection: Binding(
+-                get: { remaps[key] ?? key },
+-                set: { value in
+-                    if value == key { remaps.removeValue(forKey: key) } else { remaps[key] = value }
+-                    UserDefaults.standard.set(remaps, forKey: "keyRemaps")
+-                })) {
+-                ForEach(targets, id: \.self) { Text($0).tag($0) }
+-            }.pickerStyle(.menu)
++        DisclosureGroup("Key remapping (this game)") {
++            Toggle("WASD as arrow keys", isOn: Binding(
++                get: { effective["W"] == "Up" && effective["A"] == "Left" && effective["S"] == "Down" && effective["D"] == "Right" },
++                set: { on in
++                    if on {
++                        // Same conflict rule as single keys: overwriting
++                        // an existing WASD remap or sharing an arrow
++                        // target with another key needs confirmation.
++                        let arrows = ["Up", "Left", "Down", "Right"]
++                        let expected = ["W": "Up", "A": "Left", "S": "Down", "D": "Right"]
++                        let clash = effective.contains { key, value in
++                            // Any WASD remap that is not exactly its arrow
++                            // (W->Left included) would be overwritten.
++                            (expected[key] != nil && expected[key] != value)
++                                || (expected[key] == nil && arrows.contains(value))
++                        }
++                        if clash { pendingWASD = true; return }
++                    }
++                    applyWASD(on)
++                }))
++            ForEach(keys, id: \.self) { key in
++                Picker("Key \(key) acts as", selection: Binding(
++                    get: { let v = effective[key] ?? key; return targets.contains(v) ? v : key },   // legacy/corrupt value (e.g. Space) shows as unmapped
++                    set: { value in
++                        // W->W deletes the remap; swaps and shared targets
++                        // are allowed, shared only after the prompt below.
++                        if value != key,
++                           let other = effective.first(where: { $0.key != key && $0.value == value })?.key {
++                            pendingConflict = (key, value, other)
++                            return
++                        }
++                        applyRemap(key: key, value: value)
++                    })) {
++                    ForEach(targets, id: \.self) { Text($0).tag($0) }
++                }.pickerStyle(.menu)
++            }
++            Button("Reset key remapping") {
++                // [:] = explicitly no remaps (does not re-inherit the
++                // old global config); tilde-Esc back to its default on.
++                remaps = [:]
++                mapTildeToEsc = true
++                onChange()
++            }.disabled(remaps == [:] && mapTildeToEsc == true)
++            Text("Examples: B acts as K; W/A/S/D act as Up/Left/Down/Right. Applies at once in game, saved per game. Space cannot be remapped.")
++                .font(.caption).foregroundStyle(.secondary)
++        }
++        .confirmationDialog(
++            pendingConflict.map { "Key \($0.other) already acts as \($0.value)" } ?? "",
++            isPresented: Binding(get: { pendingConflict != nil },
++                                 set: { if !$0 { pendingConflict = nil } }),
++            titleVisibility: .visible
++        ) {
++            if let pending = pendingConflict {
++                Button("Share \(pending.value) between \(pending.other) and \(pending.key)") {
++                    applyRemap(key: pending.key, value: pending.value)
++                    pendingConflict = nil
++                }
++                Button("Cancel", role: .cancel) { pendingConflict = nil }
++            }
++        } message: {
++            Text("Both keys will send the same key. It releases only when both are let go.")
++        }
++        .confirmationDialog(
++            "WASD as arrow keys conflicts with existing remapping",
++            isPresented: $pendingWASD, titleVisibility: .visible
++        ) {
++            Button("Overwrite with WASD arrows") { applyWASD(true); pendingWASD = false }
++            Button("Cancel", role: .cancel) { pendingWASD = false }
++        } message: {
++            Text("Existing WASD or arrow-key remaps for this game will be replaced or shared.")
+         }
++    }
++
++    private func applyWASD(_ on: Bool) {
++        var next = effective
++        if on {
++            next["W"] = "Up"; next["A"] = "Left"; next["S"] = "Down"; next["D"] = "Right"
++        } else {
++            if next["W"] == "Up" { next.removeValue(forKey: "W") }
++            if next["A"] == "Left" { next.removeValue(forKey: "A") }
++            if next["S"] == "Down" { next.removeValue(forKey: "S") }
++            if next["D"] == "Right" { next.removeValue(forKey: "D") }
+         }
++        remaps = next   // explicit per-game config, [:] included
++        onChange()
+     }
+-}
+ 
++    private func applyRemap(key: String, value: String) {
++        var next = effective
++        if value == key { next.removeValue(forKey: key) } else { next[key] = value }
++        remaps = next   // explicit per-game config, [:] included
++        onChange()
++    }
++}
+ struct LibraryHUD: View {
+     /// Top offset for the overlays pinned to the top edge. This HUD ignores the
+     /// safe area, and with the game view in portrait its reported top inset can
+@@ -6587,7 +6825,19 @@ struct LibraryHUD: View {
+                     model.displayVerticalWindow = 1.0
+                     model.displayHorizontalWindow = 1.0
+                 }
+-                KeyRemapSettings()
++                if let id = model.current, model.entries.contains(where: { $0.id == id }) {
++                    // Look the entry up by id on every access: a captured
++                    // index goes stale if the library changes mid-session.
++                    KeyRemapSettings(
++                        remaps: Binding(get: { model.entries.first(where: { $0.id == id })?.keyRemaps },
++                                        set: { if var e = model.entries.first(where: { $0.id == id }) { e.keyRemaps = $0; model.save(e) } }),
++                        mapTildeToEsc: Binding(get: { model.entries.first(where: { $0.id == id })?.mapTildeToEsc },
++                                               set: { if var e = model.entries.first(where: { $0.id == id }) { e.mapTildeToEsc = $0; model.save(e) } }),
++                        onChange: {
++                            KeyRemap.activeRemaps = model.entries.first(where: { $0.id == id })?.keyRemaps
++                            KeyRemap.activeMapTildeToEsc = model.entries.first(where: { $0.id == id })?.mapTildeToEsc
++                        })
++                }
+                 Divider()
+                 // The controls come first, the easiest to reach; the overlay settings last.
+                 Toggle("Touch controls", isOn: $controls.visible)
+diff --git a/app/Madeira/LibraryGridCardCell.swift b/app/Madeira/LibraryGridCardCell.swift
+index c0c8bc8..10b8f21 100644
+--- a/app/Madeira/LibraryGridCardCell.swift
++++ b/app/Madeira/LibraryGridCardCell.swift
+@@ -106,6 +106,9 @@ final class LibraryGridCardCell: LibraryGridHeldCell {
+             cover = made
+             setNeedsLayout()
+         }
++        // Always set, empty included: a reused cell must not keep the
++        // previous game's placeholder title.
++        cover?.setPlaceholder(title: content.label?.title ?? "")
+         if content != self.content {
+             cover?.setOverlay(content.overlay)
+             labelView.label = content.label
+diff --git a/app/Madeira/LibraryGridZoomStage.swift b/app/Madeira/LibraryGridZoomStage.swift
+index 224e145..fc435b7 100644
+--- a/app/Madeira/LibraryGridZoomStage.swift
++++ b/app/Madeira/LibraryGridZoomStage.swift
+@@ -18,6 +18,14 @@ final class LibraryGridZoomCover: UIView {
+ 
+     let art = CALayer()
+     private let glyph = UIImageView()
++    /// fix26 placeholder identity (colour + initial + title) shown only
++    /// while there is no artwork, so coverless games are distinguishable
++    /// instead of identical dark cards.
++    private let gradient = CAGradientLayer()
++    private let initialLabel = UILabel()
++    private let titleLabel = UILabel()
++    private var placeholderTitle = ""
++
+     private let dim = UIView()
+     private let mark = UIImageView()
+     private(set) var exact = false
+@@ -42,6 +50,19 @@ final class LibraryGridZoomCover: UIView {
+         glyph.image = UIImage(systemName: "gamecontroller.fill", withConfiguration: config)
+         glyph.tintColor = .secondaryLabel
+         glyph.sizeToFit()
++        gradient.cornerRadius = 12
++        gradient.cornerCurve = .continuous
++        gradient.startPoint = CGPoint(x: 0, y: 0)
++        gradient.endPoint = CGPoint(x: 1, y: 1)
++        layer.addSublayer(gradient)
++        initialLabel.textColor = .white
++        initialLabel.textAlignment = .center
++        titleLabel.textColor = .white
++        titleLabel.textAlignment = .center
++        titleLabel.numberOfLines = 3
++        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
++        addSubview(initialLabel)
++        addSubview(titleLabel)
+         addSubview(glyph)
+         art.contentsGravity = .resizeAspectFill
+         art.masksToBounds = true
+@@ -75,7 +96,31 @@ final class LibraryGridZoomCover: UIView {
+     private func refreshBase() {
+         let hasArt = art.contents != nil
+         backgroundColor = hasArt ? nil : Self.placeholderFill
+-        glyph.isHidden = hasArt || overlay == .notDownloaded
++        let named = !placeholderTitle.isEmpty
++        gradient.isHidden = hasArt || !named
++        initialLabel.isHidden = hasArt || !named
++        // Title visibility is decided here only (layoutArt frames it):
++        // small cards show the initial alone.
++        titleLabel.isHidden = hasArt || !named || restArt.width < 70
++        glyph.isHidden = hasArt || overlay == .notDownloaded || named
++    }
++
++    /// fix26: name the placeholder after the game (stable colour from
++    /// the title hash, shared with LibraryArtwork's placeholder).
++    func setPlaceholder(title: String) {
++        guard title != placeholderTitle else { return }
++        placeholderTitle = title
++        if title.isEmpty {
++            initialLabel.text = nil; titleLabel.text = nil
++            refreshBase(); return
++        }
++        let hue = CoverPlaceholder.hue(for: title)
++        gradient.colors = [UIColor(hue: hue, saturation: 0.55, brightness: 0.45, alpha: 1).cgColor,
++                           UIColor(hue: hue, saturation: 0.65, brightness: 0.25, alpha: 1).cgColor]
++        initialLabel.text = CoverPlaceholder.initial(for: title)
++        titleLabel.text = title
++        layoutArt()
++        refreshBase()
+     }
+ 
+     /// `fadeIn`: art that arrives on a card showing its placeholder comes in over it (a short dissolve, never from a previous game's cover).
+@@ -103,6 +148,7 @@ final class LibraryGridZoomCover: UIView {
+         restArt = artSize
+         bounds.size = artSize
+         layoutArt()
++        refreshBase()   // title visibility depends on restArt.width
+     }
+ 
+     private func layoutArt() {
+@@ -112,6 +158,10 @@ final class LibraryGridZoomCover: UIView {
+         art.frame = b
+         CATransaction.commit()
+         dim.frame = b
++        gradient.frame = b
++        initialLabel.font = .systemFont(ofSize: max(20, b.width * 0.34), weight: .bold)
++        initialLabel.frame = CGRect(x: 4, y: b.height * 0.22, width: max(0, b.width - 8), height: b.height * 0.4)
++        titleLabel.frame = CGRect(x: 6, y: b.height * 0.62, width: max(0, b.width - 12), height: b.height * 0.34)
+         glyph.center = CGPoint(x: b.midX, y: b.midY)
+         mark.center = glyph.center
+     }
+@@ -444,6 +494,9 @@ final class LibraryGridZoomStage {
+         } else {
+             let art = LibraryGridGeometry.artworkRect(cardWidth: w).size
+             let cover = LibraryGridZoomCover(artSize: art, overlay: host.page.overlay(for: host.items[item]), traits: traits)
++            if case .card(let card) = host.items[item], let label = host.labels[card] {
++                cover.setPlaceholder(title: label.title)
++            }
+             if case .card(let card) = host.items[item], let source = LibraryGridHostController.coverSource(card, page: host.page) {
+                 let found = LibraryCoverCache.shared.image(for: source, pixelWidth: Int((art.width * scale).rounded(.up)))
+                 cover.setImage(found?.image, exact: found?.exact ?? false)
