@@ -1,0 +1,891 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index c2edc4e..c027e03 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -125,57 +125,169 @@ final class MetalHostView: UIView {
+     }
+ }
+ 
+-/// fix23 blurred bar fill: low-rate snapshot of the presented host,
+-/// stretched full-screen behind it under a blur. If Metal content does
+-/// not snapshot (black), bars become dark blurred instead of pure
+-/// black; device test decides. 2 fps at quarter size for heat.
++/// fix25 blurred bar fill: the game's cover picture, blurred and
++/// darkened once and cached, behind the presented host. The fix23
++/// version snapshotted the host every 0.5 s; drawHierarchy cannot
++/// capture the CAMetalLayer drawable, so it rendered grey and cost
++/// heat. Static cover only: no timer, no per-frame work. No cover
++/// (or the fetch fails) falls back to plain black, never grey.
++/// Only shown when bars can exist: fill-screen balance turns it off.
+ final class BlurFillView: UIView {
+     static let shared = BlurFillView()
+     private let imageView = UIImageView()
+-    private var timer: Timer?
++    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .dark))
++    private var coverKey: String?
++    /// Actual on-screen state for the heat log.
++    var blurActive: Bool { !isHidden && imageView.image != nil }
+     private init() {
+         super.init(frame: .zero)
+         isUserInteractionEnabled = false
+         backgroundColor = .black
+         imageView.contentMode = .scaleAspectFill
+         imageView.clipsToBounds = true
++        imageView.backgroundColor = .black
+         addSubview(imageView)
+-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .dark))
+-        blur.frame = bounds; blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+-        addSubview(blur)
++        // GPT review: a dark blur effect over plain black (no cover)
++        // renders grey, so the effect view stays hidden until a
++        // cover image actually exists; no cover = pure black.
++        blurView.isHidden = true
++        blurView.frame = bounds; blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
++        addSubview(blurView)
+     }
+     required init?(coder: NSCoder) { fatalError() }
+     override func layoutSubviews() { super.layoutSubviews(); imageView.frame = bounds }
+-    override func didMoveToWindow() {
+-        super.didMoveToWindow()
+-        if window == nil { timer?.invalidate(); timer = nil }
+-    }
+     /// Lives inside the SwiftUI placeholder, not the window: anything put in
+     /// the window next to the game host would cover the menu and controls.
+     func setActive(_ on: Bool, in parent: UIView) {
+-        if on {
+-            if superview !== parent { removeFromSuperview(); parent.insertSubview(self, at: 0) }
+-            frame = parent.bounds
+-            isHidden = false
+-            if timer == nil {
+-                timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.snap() }
+-                snap()
+-            }
+-        } else {
+-            isHidden = true; timer?.invalidate(); timer = nil
++        guard on else { isHidden = true; return }
++        if superview !== parent { removeFromSuperview(); parent.insertSubview(self, at: 0) }
++        frame = parent.bounds
++        isHidden = false
++        loadCoverIfNeeded()
++    }
++    private func loadCoverIfNeeded() {
++        let entry = LibraryModel.shared.activeEntry
++        let key = entry?.coverFile ?? entry?.steamID.map { "steam:\($0)" } ?? entry?.steamAppID.map { "steam:\($0)" }
++        guard key != coverKey else { return }
++        coverKey = key
++        imageView.image = nil; blurView.isHidden = true
++        guard let key else { return }   // no cover: plain black, no grey blur layer
++        if let name = entry?.coverFile {
++            let path = LibraryModel.documents
++                .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path
++            if let image = UIImage(contentsOfFile: path) { imageView.image = Self.darkened(image); blurView.isHidden = false }
++            return
+         }
++        // Steam cover, fetched once per game and kept in memory only.
++        guard let id = entry?.steamID ?? entry?.steamAppID, let url = SteamCatalog.cover(id) else { return }
++        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
++            guard let data, let image = UIImage(data: data) else { return }
++            DispatchQueue.main.async {
++                guard let self, self.coverKey == key else { return }
++                self.imageView.image = Self.darkened(image); self.blurView.isHidden = false
++            }
++        }.resume()
+     }
+-    private func snap() {
+-        let host = MetalHostView.shared
+-        guard host.bounds.width > 1, host.bounds.height > 1 else { return }
+-        let size = CGSize(width: max(64, host.bounds.width / 4), height: max(64, host.bounds.height / 4))
+-        let renderer = UIGraphicsImageRenderer(size: size)
+-        imageView.image = renderer.image { _ in
+-            host.drawHierarchy(in: CGRect(origin: .zero, size: size), afterScreenUpdates: false)
++    /// Downscale to at most 512 px and darken once; the blur view on
++    /// top does the blurring, so this stays a one-time cost.
++    private static func darkened(_ image: UIImage) -> UIImage {
++        let scale = min(1, 512 / max(image.size.width, image.size.height))
++        let size = CGSize(width: max(1, image.size.width * scale),
++                          height: max(1, image.size.height * scale))
++        return UIGraphicsImageRenderer(size: size).image { _ in
++            image.draw(in: CGRect(origin: .zero, size: size))
++            UIColor.black.withAlphaComponent(0.45).setFill()
++            UIRectFill(CGRect(origin: .zero, size: size))
+         }
+     }
+ }
+ 
++/// fix25 heat diagnostics: one [heat] line every 5 s while enabled
++/// in a session, never per frame. Submit/display frame rates from
++/// the existing counters, CPU + busiest thread from CPUMeter,
++/// thermal/brightness/battery via the existing [device-load] line.
++/// No 1% low: 50 ms frame-count sampling misreads a steady 30 fps
++/// as ~20 (GPT review), and per-frame timestamps are not exposed;
++/// the metric is removed rather than logged wrong. GPU time is not exposed
++/// to the app: logged as unavailable, never as 0%.
++final class HeatDiagnostics {
++    static let shared = HeatDiagnostics()
++    private var timer: Timer?
++    private let cpu = CPUMeter()
++    private var lastSubmit: UInt64 = 0
++    private var lastDisplay: UInt64 = 0
++    private var lastTime = 0.0
++    private(set) var layoutCount = 0
++    private(set) var guestChanges = 0
++    private var lastGuest = CGSize.zero
++    private init() {}
++
++    func noteLayout(guest: CGSize) {
++        layoutCount += 1
++        if guest != lastGuest {
++            if lastGuest != .zero { guestChanges += 1 }
++            lastGuest = guest
++        }
++    }
++
++    func setEnabled(_ on: Bool) {
++        if on, timer == nil {
++            lastSubmit = madeira_frame_count()
++            lastDisplay = winios_surface_present_count()
++            lastTime = CACurrentMediaTime()
++            _ = cpu.sample()   // prime; first sample is nil by design
++            let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.report() }
++            timer = t
++            RunLoop.main.add(t, forMode: .common)
++            fputs("[heat] diagnostics on (5s)\n", stderr)
++        } else if !on, timer != nil {
++            timer?.invalidate(); timer = nil
++            fputs("[heat] diagnostics off\n", stderr)
++        }
++    }
++
++    private func report() {
++        let now = CACurrentMediaTime()
++        let dt = max(now - lastTime, 0.001)
++        let submit = madeira_frame_count()
++        let display = winios_surface_present_count()
++        let submitFPS = Double(submit &- lastSubmit) / dt
++        let displayFPS = Double(display &- lastDisplay) / dt
++        lastSubmit = submit; lastDisplay = display; lastTime = now
++        let cpuSample = cpu.sample()
++        let cpuText = cpuSample.map { String(format: "%.0f%% top-thread=%.0f%%", $0.total, $0.top) }
++            ?? "unavailable"
++        let library = LibraryModel.shared
++        let drawable = MetalHostView.shared.metalLayer.drawableSize
++        let device = UIDevice.current
++        if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
++        let battery = device.batteryLevel < 0 ? "?" : String(Int((device.batteryLevel * 100).rounded()))
++        let charging = device.batteryState == .charging || device.batteryState == .full
++        // GPT review: present_fps is the surface present rate, NOT
++        // the panel refresh rate (unavailable from the app layer;
++        // panel_max is only the screen maximum). The two restart
++        // switches are logged both as currently set and as they
++        // were at this session's launch (the values in effect).
++        let fillActive = library.fillScreen && !library.originalScaling
++        fputs(String(format: "[heat] thermal=%@ submit=%.1ffps present_fps=%.1f refresh=unavailable panel_max=%dHz cpu=%@ gpu=unavailable fps_mode=%d drawable=%.0fx%.0f guest=%.0fx%.0f fill_active=%d balance=%.2f blur_active=%d orig_scaling=%d orig_launch_args=%d orig_launch_args_at_launch=%d orig_window=%d orig_window_at_launch=%d brightness=%.2f battery=%@%% charging=%d layouts=%d guest_changes=%d\n",
++                     DeviceLoadDiagnostics.thermalName(ProcessInfo.processInfo.thermalState),
++                     submitFPS, displayFPS,
++                     UIScreen.main.maximumFramesPerSecond, cpuText,
++                     library.fpsMode,
++                     drawable.width, drawable.height, lastGuest.width, lastGuest.height,
++                     fillActive ? 1 : 0, library.fillBalance,
++                     BlurFillView.shared.blurActive ? 1 : 0,
++                     library.originalScaling ? 1 : 0,
++                     library.originalLaunchArgs ? 1 : 0,
++                     library.launchOriginalLaunchArgs ? 1 : 0,
++                     library.originalWindowSize ? 1 : 0,
++                     library.launchOriginalWindowSize ? 1 : 0,
++                     UIScreen.main.brightness, battery, charging ? 1 : 0,
++                     layoutCount, guestChanges), stderr)
++        DeviceLoadDiagnostics.report()
++    }
++}
++
+ // SwiftUI-hosted placeholder: geometry + touch input only.
+ final class MetalBackedView: UIView {
+     private static var layerRegistered = false
+@@ -296,6 +408,16 @@ final class MetalBackedView: UIView {
+         return library.current != nil ? CGFloat(library.displayHorizontalCompleteness) : 1.0
+     }
+ 
++    /// fix25: balance only on the Wine game path (never the RPG web
++    /// runner, which lays out separately), and never on the original
++    /// display path. nil = fix24 letterbox.
++    private func effectiveFillBalance() -> CGFloat? {
++        let library = LibraryModel.shared
++        guard library.current != nil, library.fillScreen,
++              !library.originalScaling else { return nil }
++        return CGFloat(library.fillBalance)
++    }
++
+     /// The presented drawable's size, or `.zero` until this session has
+     /// presented into it (before that it is the 800x600 seed or the last
+     /// session's size, and Aspect would letterbox against the wrong shape).
+@@ -318,7 +440,8 @@ final class MetalBackedView: UIView {
+                                        bounds: bounds, mode: effectiveDisplayMode(),
+                                        zoom: effectiveDisplayZoom(),
+                                        verticalZoom: effectiveVerticalZoom(),
+-                                       horizontalZoom: effectiveHorizontalZoom())
++                                       horizontalZoom: effectiveHorizontalZoom(),
++                                       balance: effectiveFillBalance())
+         return CGRect(x: r.minX, y: r.minY, width: max(r.width, 1), height: max(r.height, 1))
+     }
+ 
+@@ -332,14 +455,23 @@ final class MetalBackedView: UIView {
+         guard let w = window else { return }
+         let r = gameRect()
+         MetalHostView.shared.frame = convert(r, to: w)
+-        BlurFillView.shared.setActive(LibraryModel.shared.current != nil && LibraryModel.shared.blurFill, in: self)
++        // fix25: no background blur while balance fills the screen
++        // (no bars to fill) or on the original display path.
++        BlurFillView.shared.setActive(LibraryModel.shared.current != nil && LibraryModel.shared.blurFill
++                                      && effectiveFillBalance() == nil
++                                      && !LibraryModel.shared.originalScaling, in: self)
++        HeatDiagnostics.shared.noteLayout(guest: guestSize())
++        HeatDiagnostics.shared.setEnabled(LibraryModel.shared.current != nil
++                                          && LibraryModel.shared.heatDiagnostics)
+         // The desktop compositor lays the guest display out in the same rect,
+         // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
+         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
+         let guest = guestSize(), mode = effectiveDisplayMode(), zoom = effectiveDisplayZoom(), vzoom = effectiveVerticalZoom(), hzoom = effectiveHorizontalZoom()
+         let drawable = drawableAspect()
+-        let line = String(format: "mode=%@ zoom=%.2f vzoom=%.2f hzoom=%.2f guest=%.0fx%.0f drawable=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
+-                          mode.rawValue, zoom, vzoom, hzoom, guest.width, guest.height, drawable.width, drawable.height, bounds.width, bounds.height,
++        let line = String(format: "mode=%@ zoom=%.2f vzoom=%.2f hzoom=%.2f balance=%@ guest=%.0fx%.0f drawable=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
++                          mode.rawValue, zoom, vzoom, hzoom,
++                          effectiveFillBalance().map { String(format: "%.2f", $0) } ?? "off",
++                          guest.width, guest.height, drawable.width, drawable.height, bounds.width, bounds.height,
+                           r.minX, r.minY, r.width, r.height)
+         if line != Self.lastApplied {
+             Self.lastApplied = line
+@@ -351,6 +483,14 @@ final class MetalBackedView: UIView {
+     /// UIKit reports pre-rotation bounds while a rotation is still animating,
+     /// and DXMT may not have published the new drawable size yet. A burst of
+     /// triggers collapses into one trailing re-apply.
++    /// fix25: the live final display rect and bounds, for the
++    /// session menu's distortion/crop preview (GPT review: derive
++    /// it from gameRect() + bounds, Zoom included, not the preset).
++    static func currentRectAndBounds() -> (rect: CGRect, bounds: CGRect)? {
++        guard let v = keyboardTarget, v.bounds.width > 0, v.bounds.height > 0 else { return nil }
++        return (v.gameRect(), v.bounds)
++    }
++
+     static func refreshDisplayMode(reason: String = "refresh") {
+         keyboardTarget?.applyDisplayMode(reason: reason)
+         pendingSettle?.cancel()
+@@ -438,9 +578,21 @@ final class MetalBackedView: UIView {
+             Self.cursor = CGPoint(x: CGFloat(px), y: CGFloat(py))   // keep the trackpad cursor in step
+             return (px, py)
+         }
++        // fix25 (GPT review): invert the final displayed rect
++        // directly. The old path fed gameRect() into
++        // GameSurfaceLayout.map, which recomputed a display rect
++        // inside it (and ignores .stretch), so balance/crop skewed
++        // input. Client origin offset is preserved; relative mouse
++        // deltas never pass through here and are not scaled.
+         let client = pointerRect()
+-        let g = GameSurfaceLayout.map(point: p, guest: client.size, bounds: gameRect(), mode: .stretch)
+-        return (Int32(client.minX + g.x), Int32(client.minY + g.y))
++        let r = gameRect()
++        guard r.width > 0, r.height > 0, client.width > 0, client.height > 0 else {
++            return (Int32(client.minX), Int32(client.minY))
++        }
++        let x = (p.x - r.minX) * client.width / r.width
++        let y = (p.y - r.minY) * client.height / r.height
++        return (Int32(client.minX + min(max(x, 0), client.width - 1)),
++                Int32(client.minY + min(max(y, 0), client.height - 1)))
+     }
+ 
+     // ==================================================================
+@@ -1263,7 +1415,13 @@ extension MetalBackedView: UIKeyInput {
+             }
+             guard let (rawVK, shift) = MetalBackedView.vkForChar(ch) else { continue }
+             let vk = KeyRemap.apply(letterVK: rawVK)
+-            if HardwareInput.shared.shouldSuppressText(vk: vk) { continue }
++            // fix25 keyboard diagnostic only: name the text-channel
++            // fate of space/return (the keys that do not advance).
++            let suppressed = HardwareInput.shared.shouldSuppressText(vk: vk)
++            if vk == 0x20 || vk == 0x0D {
++                fputs("[key-diag] insertText vk=0x\(String(vk, radix: 16)) suppressed=\(suppressed)\n", stderr)
++            }
++            if suppressed { continue }
+             if shift { winios_post_key(0x10, 1) }   // VK_SHIFT down
+             winios_post_key(vk, 1)
+             winios_post_key(vk, 0)
+diff --git a/app/Madeira/GuestDisplay.swift b/app/Madeira/GuestDisplay.swift
+index 2514c55..0f66ec2 100644
+--- a/app/Madeira/GuestDisplay.swift
++++ b/app/Madeira/GuestDisplay.swift
+@@ -65,7 +65,7 @@ enum GameSurfaceLayout {
+     ///   game whose back buffer is 4:3 on a 16:9 monitor is stretched by the
+     ///   layer in every other mode; here it is scaled uniformly. Falls back to
+     ///   the guest shape until a drawable size is known (`aspect == .zero`).
+-    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0, horizontalZoom: CGFloat = 1.0) -> CGRect {
++    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0, horizontalZoom: CGFloat = 1.0, balance: CGFloat? = nil) -> CGRect {
+         guard guest.width > 0, guest.height > 0,
+               bounds.width > 0, bounds.height > 0 else { return bounds }
+         // fix9: uniform scale only. The whole presented frame (drawable
+@@ -92,17 +92,79 @@ enum GameSurfaceLayout {
+         // mouse mapping share this rect (map below), so input follows.
+         let vz = min(max(verticalZoom, 0.5), 1.33)
+         let hz = min(max(horizontalZoom, 0.5), 1.33)
++        // fix25 fill balance (GPT review formula): fill the whole
++        // screen with no bars. sx/sy stretch the shape to bounds,
++        // s = max(sx, sy) is the uniform cover scale, and
++        // Sx = sx + t(s-sx), Sy = sy + t(s-sy) interpolates:
++        // t=0 stretch only (complete, distorted), t=1 crop only
++        // (undistorted, edges cut), 0.5 splits both. Centred, so
++        // overflow crops symmetrically. nil = fix24 letterbox
++        // exactly (original-path control). Completeness does NOT
++        // stack on balance (hz/vz ignored here); Zoom still scales.
++        // Touch/mouse invert this same rect, so input follows.
++        if let balance {
++            let t = min(max(balance, 0), 1)
++            let sx = bounds.width / shape.width
++            let sy = bounds.height / shape.height
++            let cover = max(sx, sy)
++            // GPT review: fill must never reopen bars, so the
++            // effective zoom floor is 100% while balance is on
++            // (zoom < 100% would shrink the filled rect).
++            let fillZoom = max(z, 1.0)
++            let w = shape.width * (sx + t * (cover - sx)) * fillZoom
++            let h = shape.height * (sy + t * (cover - sy)) * fillZoom
++            return CGRect(x: bounds.minX + (bounds.width - w) / 2,
++                          y: bounds.minY + (bounds.height - h) / 2,
++                          width: w, height: h)
++        }
+         let w = shape.width * scale * hz, h = shape.height * scale * vz
+         return CGRect(x: bounds.minX + (bounds.width - w) / 2,
+                       y: bounds.minY + (bounds.height - h) / 2,
+                       width: w, height: h)
+     }
+ 
++    /// fix25: expected distortion and crop for a balance value, for
++    /// the slider label. Shape/screen are aspect ratios (w/h).
++    /// Distortion is how much taller (or wider) characters get than
++    /// native; crop is the total share of the picture cut off the
++    /// overflowing axis (half per side, centred).
++    static func balancePreview(shapeAspect: Double, screenAspect: Double, balance: Double)
++        -> (distortionPercent: Double, cropPercent: Double) {
++        guard shapeAspect > 0, screenAspect > 0 else { return (0, 0) }
++        let t = min(max(balance, 0), 1)
++        let sx = screenAspect / shapeAspect, sy = 1.0
++        let cover = max(sx, sy)
++        let bigX = sx + t * (cover - sx), bigY = sy + t * (cover - sy)
++        let rectAspect = shapeAspect * bigX / bigY
++        let distortion = abs(bigY / bigX - 1) * 100
++        let crop = rectAspect > screenAspect
++            ? (1 - screenAspect / rectAspect) * 100
++            : (1 - rectAspect / screenAspect) * 100
++        return (distortion, max(crop, 0))
++    }
++
++    /// fix25 (GPT review): distortion/crop of the FINAL display
++    /// rect against the actual display area, Zoom included.
++    /// Distortion compares the rect's aspect with the picture's
++    /// native aspect; crop is per axis (centred overflow).
++    static func rectPreview(rect: CGRect, bounds: CGRect, shapeAspect: Double)
++        -> (distortionPercent: Double, cropXPercent: Double, cropYPercent: Double) {
++        guard rect.width > 0, rect.height > 0, bounds.width > 0, bounds.height > 0,
++              shapeAspect > 0 else { return (0, 0, 0) }
++        let rectAspect = Double(rect.width / rect.height)
++        let distortion = abs(shapeAspect / rectAspect - 1) * 100
++        let cropX = rect.width > bounds.width
++            ? (1 - Double(bounds.width / rect.width)) * 100 : 0
++        let cropY = rect.height > bounds.height
++            ? (1 - Double(bounds.height / rect.height)) * 100 : 0
++        return (distortion, cropX, cropY)
++    }
++
+     /// A point in `bounds`'s coordinate space (a touch) in guest pixels for
+     /// `mode`, clamped to the guest surface; a touch in Fill's cropped margin
+     /// clamps to the nearest edge.
+-    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0, horizontalZoom: CGFloat = 1.0) -> CGPoint {
+-        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode, zoom: zoom, verticalZoom: verticalZoom, horizontalZoom: horizontalZoom)
++    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, zoom: CGFloat = 1.0, verticalZoom: CGFloat = 1.0, horizontalZoom: CGFloat = 1.0, balance: CGFloat? = nil) -> CGPoint {
++        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode, zoom: zoom, verticalZoom: verticalZoom, horizontalZoom: horizontalZoom, balance: balance)
+         guard r.width > 0, r.height > 0 else { return .zero }
+         let x = (point.x - r.minX) * guest.width / r.width
+         let y = (point.y - r.minY) * guest.height / r.height
+@@ -227,6 +289,9 @@ enum ResolutionChoices {
+     static let threeTwo = [(960, 640), (1280, 854), (1440, 960), (1620, 1080), (1920, 1280)]
+     static let sixteenTen = [(1280, 800), (1440, 900), (1680, 1050), (1920, 1200)]
+     static let twentyOneNine = [(1680, 720), (1920, 810), (2560, 1080)]
++    // fix25: 7:5 sits between 3:2 and 4:3, a step closer to filling
++    // a 4:3 screen than the favoured 1920x1280 (3:2).
++    static let sevenFive = [(1400, 1000), (1680, 1200), (1792, 1280), (1960, 1400), (2240, 1600)]
+ 
+     static func aspect(_ s: Screen) -> Double {
+         s.points.height > 0 ? Double(s.points.width / s.points.height) : 16.0 / 9
+@@ -283,15 +348,16 @@ enum ResolutionChoices {
+         var out = [Group(title: "This screen's shape", choices: own)]
+         // fix18: pick a ratio, then a size in it; Zoom fits it to the
+         // whole screen proportionally at 100%.
+-        for (name, sizes) in [("16:9 widescreen", widescreen), ("4:3 classic", classic),
+-                              ("3:2", threeTwo), ("16:10", sixteenTen), ("21:9 ultrawide", twentyOneNine)] {
++        for (name, sizes) in [("16:9 widescreen", widescreen), ("16:10", sixteenTen),
++                              ("3:2", threeTwo), ("7:5", sevenFive), ("4:3 classic", classic),
++                              ("21:9 ultrawide", twentyOneNine)] {
+             let (w0, h0) = sizes[0]
+             let r = Double(w0) / Double(h0) / aspect(s)
+             let note = fills(w0, h0, screen: s) ? "fills this screen" : (r > 1 ? "bars above and below" : "bars at the sides")
+             // A size already offered in this screen's shape (1280x720 on a 16:9 phone) is listed once.
+             let rest = sizes.filter { size in !own.contains(where: { $0.w == size.0 && $0.h == size.1 }) }
+             if !rest.isEmpty {
+-                out.append(Group(title: "\(name) · \(note)", choices: rest.map { Choice(w: $0.0, h: $0.1, label: "\($0.0)×\($0.1)") }))
++                out.append(Group(title: "\(name) · \(note)", choices: rest.map { Choice(w: $0.0, h: $0.1, label: "\($0.0)×\($0.1) · \(Self.loadPercent($0.0, $0.1))% load") }))
+             }
+         }
+         return out
+@@ -306,6 +372,30 @@ enum ResolutionChoices {
+         return Choice(w: w, h: 480, label: "\(w)×480 · for MetalFX 1.5×")
+     }
+ 
++    /// fix25: pixel count relative to 1920x1080, as a whole percent.
++    /// A load hint only; pixels are not frame rate or heat.
++    static func loadPercent(_ w: Int, _ h: Int) -> Int {
++        Int((Double(w * h) / Double(1920 * 1080) * 100).rounded())
++    }
++
++    /// fix25 resolution search: "1920" matches either side, "3:2" or
++    /// "3/2" matches the ratio group, "1920x1280" / "1920×1280" the
++    /// exact size, "1080p" / "720p" / "1440p" / "4k" the usual names.
++    static func matches(_ query: String, choice: Choice, groupTitle: String) -> Bool {
++        let q = query.lowercased().trimmingCharacters(in: .whitespaces)
++        if q.isEmpty { return true }
++        let size = "\(choice.w)x\(choice.h)"
++        if size.contains(q.replacingOccurrences(of: "×", with: "x").replacingOccurrences(of: " ", with: "")) { return true }
++        if groupTitle.lowercased().contains(q.replacingOccurrences(of: "/", with: ":")) { return true }
++        switch q {
++        case "1080p": return choice.h == 1080
++        case "720p": return choice.h == 720
++        case "1440p": return choice.h == 1440
++        case "4k", "2160p": return choice.w >= 3840 || choice.h >= 2160
++        default: return choice.label.lowercased().contains(q)
++        }
++    }
++
+     /// A stored "WxH" that none of `groups` offers (a size chosen on another
+     /// device, or typed into madeira.cfg), so a picker never shows a blank
+     /// choice; nil when it is offered or does not parse.
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 7b50f76..441378d 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -1308,6 +1308,11 @@ final class HardwareInput: ObservableObject {
+             return
+         }
+         syncKeys()
++        // fix25 keyboard diagnostic only: space/return fate on the
++        // raw path (posted = in the down set syncKeys just sent).
++        if vk == 0x20 || vk == 0x0D {
++            log("key-diag vk=0x\(String(vk, radix: 16)) pressed=\(pressed) focused=\(keyboardFocused) posted=\(keysPosted.down.contains(vk))")
++        }
+         startTicker()
+     }
+ 
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 7de27f5..3fad9ba 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -222,6 +222,26 @@ struct LibraryEntry: Codable, Identifiable {
+     var blurFill: Bool?
+     /// fix23 Unity 4:3 window (nil = off).
+     var unityCanvasExpand: Bool?
++    /// fix25 fill the screen, no bars (nil = on): the presented rect
++    /// is stretched/cropped to bounds by fillBalance. Off restores
++    /// the fix24 letterbox exactly (original-path heat control).
++    var fillScreen: Bool?
++    /// fix25 fill balance 0...1 (nil = 0.5): 0 = stretch only
++    /// (complete, distorted), 1 = crop only (undistorted, edges cut).
++    var fillBalance: Double?
++    /// fix25 heat diagnostics logging every 5 s (nil = off).
++    var heatDiagnostics: Bool?
++    /// fix25 original-path heat controls, split (GPT review) so a
++    /// heat difference can be attributed to one variable at a time:
++    /// scaling = fix24 letterbox, no fill/blur (immediate);
++    /// launchArgs = no fix13 Unity -screen-width/height (restart);
++    /// windowSize = MADEIRA_DIRECT_WINDOW_SIZE=0 (restart).
++    /// nil = off. originalDisplayPath is the pre-split combined
++    /// switch, kept only as a migration fallback for saved entries.
++    var originalScaling: Bool?
++    var originalLaunchArgs: Bool?
++    var originalWindowSize: Bool?
++    var originalDisplayPath: Bool?
+     /// FPS limit: 1 = 60, 3 = 30, 4 = 40, 0 = display maximum, 2 = uncapped (madeira_set_vsync_locked).
+     var fpsMode = 1
+     /// FEX's X87ReducedPrecision for this game: true exports 1 (reduced, fast).
+@@ -481,6 +501,21 @@ struct LibraryEntry: Codable, Identifiable {
+     }
+     var effectiveUnityLockAspect: Bool { unityLockAspect ?? false }
+     var effectiveBlurFill: Bool { blurFill ?? false }
++    var effectiveFillScreen: Bool { fillScreen ?? true }
++    var effectiveFillBalance: Double { min(max(fillBalance ?? 0.5, 0), 1) }
++    var effectiveHeatDiagnostics: Bool { heatDiagnostics ?? false }
++    var effectiveOriginalScaling: Bool { originalScaling ?? originalDisplayPath ?? false }
++    var effectiveOriginalLaunchArgs: Bool { originalLaunchArgs ?? originalDisplayPath ?? false }
++    var effectiveOriginalWindowSize: Bool { originalWindowSize ?? originalDisplayPath ?? false }
++    /// GPT review: materialise the three split switches from the
++    /// legacy combined field BEFORE clearing it, so editing one
++    /// toggle cannot switch the other two off.
++    mutating func migrateOriginalDisplayPath() {
++        if originalScaling == nil { originalScaling = originalDisplayPath }
++        if originalLaunchArgs == nil { originalLaunchArgs = originalDisplayPath }
++        if originalWindowSize == nil { originalWindowSize = originalDisplayPath }
++        originalDisplayPath = nil
++    }
+     var effectiveUnityCanvasExpand: Bool { unityCanvasExpand ?? false }
+ 
+     var effectiveResolution: String {
+@@ -642,7 +677,7 @@ struct LibraryEntry: Codable, Identifiable {
+         if servicesScript != nil { path = servicesScriptPath; extra = ""; batch = true }
+         // fix13: Unity window must match the guest monitor or edges are cut
+         // inside the frame (1920x1080 cropped, 960x540 complete).
+-        if !batch, servicesScript == nil, !extra.contains("-screen-width") {
++        if !batch, servicesScript == nil, !extra.contains("-screen-width"), !effectiveOriginalLaunchArgs {
+             let isUnity = isUnityGame
+             let parts = effectiveResolution.lowercased().split(separator: "x").compactMap { Int($0) }
+             if isUnity, parts.count == 2 {
+@@ -1045,6 +1080,7 @@ struct LibraryEntry: Codable, Identifiable {
+         // fix13: force the game window client to the chosen resolution at 0,0
+         // for direct launches (desktop sessions keep their own desktop).
+         if desktop == true || runsInDesktop { unsetenv("MADEIRA_DIRECT_WINDOW_SIZE") }
++        else if effectiveOriginalWindowSize { setenv("MADEIRA_DIRECT_WINDOW_SIZE", "0", 1) }
+         else if MadeiraConfig.get("env.MADEIRA_DIRECT_WINDOW_SIZE") == nil { setenv("MADEIRA_DIRECT_WINDOW_SIZE", "1", 1) }
+         GuestDisplay.configureSessionDefault(view: CGSize(width: 1280, height: 720), knob: effectiveResolution)
+     }
+@@ -1161,6 +1197,12 @@ final class LibraryModel: ObservableObject {
+         displayVerticalCompleteness = entry.effectiveDisplayVerticalCompleteness
+         displayHorizontalCompleteness = entry.effectiveDisplayHorizontalCompleteness
+         blurFill = entry.effectiveBlurFill
++        fillScreen = entry.effectiveFillScreen
++        fillBalance = entry.effectiveFillBalance
++        heatDiagnostics = entry.effectiveHeatDiagnostics
++        originalScaling = entry.effectiveOriginalScaling
++        originalLaunchArgs = entry.effectiveOriginalLaunchArgs
++        originalWindowSize = entry.effectiveOriginalWindowSize
+         var played = entry; played.lastPlayed = Date(); save(played)
+         webSession = RPGWebSession(entry: entry, index: index, root: root)
+     }
+@@ -1172,6 +1214,14 @@ final class LibraryModel: ObservableObject {
+             entry.displayHorizontalWindow = abs(displayHorizontalWindow - 1.0) > 0.005 ? (displayHorizontalWindow * 100).rounded() / 100 : nil
+             entry.displayVerticalCompleteness = abs(displayVerticalCompleteness - 1.0) > 0.005 ? (displayVerticalCompleteness * 100).rounded() / 100 : nil
+             entry.displayHorizontalCompleteness = abs(displayHorizontalCompleteness - 1.0) > 0.005 ? (displayHorizontalCompleteness * 100).rounded() / 100 : nil
++            entry.blurFill = blurFill ? true : nil
++            entry.fillScreen = fillScreen ? nil : false
++            entry.fillBalance = abs(fillBalance - 0.5) > 0.005 ? (fillBalance * 100).rounded() / 100 : nil
++            entry.heatDiagnostics = heatDiagnostics ? true : nil
++            entry.originalScaling = originalScaling ? true : nil
++            entry.originalLaunchArgs = originalLaunchArgs ? true : nil
++            entry.originalWindowSize = originalWindowSize ? true : nil
++            entry.originalDisplayPath = nil
+             save(entry)
+         }
+         webSession = nil
+@@ -1229,6 +1279,29 @@ final class LibraryModel: ObservableObject {
+     @Published var blurFill = false {
+         didSet { if blurFill != oldValue { MetalBackedView.refreshDisplayMode(reason: "blurfill") } }
+     }
++    /// fix25 fill screen (no bars) + balance for this session.
++    @Published var fillScreen = true {
++        didSet { if fillScreen != oldValue { MetalBackedView.refreshDisplayMode(reason: "fillscreen") } }
++    }
++    @Published var fillBalance: Double = 0.5 {
++        didSet { if abs(fillBalance - oldValue) > 0.0001 { MetalBackedView.refreshDisplayMode(reason: "balance") } }
++    }
++    /// fix25 heat diagnostics (5 s log) for this session.
++    @Published var heatDiagnostics = false {
++        didSet { if heatDiagnostics != oldValue { MetalBackedView.refreshDisplayMode(reason: "heatdiag") } }
++    }
++    /// fix25 original-path heat controls for this session, split
++    /// per GPT review; launch/window parts apply on next launch.
++    @Published var originalScaling = false {
++        didSet { if originalScaling != oldValue { MetalBackedView.refreshDisplayMode(reason: "origscaling") } }
++    }
++    @Published var originalLaunchArgs = false
++    @Published var originalWindowSize = false
++    /// GPT review: the restart switches as they were when this
++    /// session launched (the values actually in effect), for the
++    /// heat log; the @Published pair above is the current setting.
++    private(set) var launchOriginalLaunchArgs = false
++    private(set) var launchOriginalWindowSize = false
+     /// Target guest pixels at the session window sliders, for the menu
+     /// preview; same guestSize the next launch will use.
+     var sessionWindowPreview: String {
+@@ -1937,6 +2010,14 @@ final class LibraryModel: ObservableObject {
+         displayVerticalCompleteness = entry.effectiveDisplayVerticalCompleteness
+         displayHorizontalCompleteness = entry.effectiveDisplayHorizontalCompleteness
+         blurFill = entry.effectiveBlurFill
++        fillScreen = entry.effectiveFillScreen
++        fillBalance = entry.effectiveFillBalance
++        heatDiagnostics = entry.effectiveHeatDiagnostics
++        originalScaling = entry.effectiveOriginalScaling
++        originalLaunchArgs = entry.effectiveOriginalLaunchArgs
++        originalWindowSize = entry.effectiveOriginalWindowSize
++        launchOriginalLaunchArgs = originalLaunchArgs
++        launchOriginalWindowSize = originalWindowSize
+         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
+         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
+         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+@@ -2174,6 +2255,13 @@ final class LibraryModel: ObservableObject {
+                 entry.displayVerticalCompleteness = abs(displayVerticalCompleteness - 1.0) > 0.005 ? (displayVerticalCompleteness * 100).rounded() / 100 : nil
+                 entry.displayHorizontalCompleteness = abs(displayHorizontalCompleteness - 1.0) > 0.005 ? (displayHorizontalCompleteness * 100).rounded() / 100 : nil
+                 entry.blurFill = blurFill ? true : nil
++                entry.fillScreen = fillScreen ? nil : false
++                entry.fillBalance = abs(fillBalance - 0.5) > 0.005 ? (fillBalance * 100).rounded() / 100 : nil
++                entry.heatDiagnostics = heatDiagnostics ? true : nil
++                entry.originalScaling = originalScaling ? true : nil
++            entry.originalLaunchArgs = originalLaunchArgs ? true : nil
++            entry.originalWindowSize = originalWindowSize ? true : nil
++            entry.originalDisplayPath = nil
+             }
+             save(entry)
+         }
+@@ -2202,6 +2290,12 @@ final class LibraryModel: ObservableObject {
+         displayVerticalCompleteness = 1.0
+         displayHorizontalCompleteness = 1.0
+         blurFill = false
++        fillScreen = true
++        fillBalance = 0.5
++        heatDiagnostics = false
++        originalScaling = false
++        originalLaunchArgs = false
++        originalWindowSize = false
+         LogStore.shared.setDisplayActive(true)
+         launching = false; launchLogs = false; LibraryKeyboard.hide()
+         DockStartScreen.shared.finish()
+@@ -4274,6 +4368,11 @@ struct LibraryDetail: View {
+     @Environment(\.dismiss) private var dismiss
+     @ObservedObject private var model = LibraryModel.shared
+     @State private var importCover = false
++    /// fix25 resolution search + custom size fields.
++    @State private var resolutionSearch = ""
++    @State private var customWidth = ""
++    @State private var customHeight = ""
++    @State private var customError: String?
+     /// madeira-bcd: this game's own switches as the fork stores them (reloadBCD).
+     @State private var bcd = BCDGameValues()
+     @State private var findCover = false
+@@ -4526,10 +4625,20 @@ struct LibraryDetail: View {
+             // ml1172: this device's choices (ResolutionChoices), grouped.
+             let groups = ResolutionChoices.groups()
+             let metalFX = ResolutionChoices.metalFX(in: groups)
++            // fix25: search (1920 / 3:2 / 1080p / 1920x1280) filters
++            // the picker; the current choice always stays listed.
++            TextField("Search resolutions (1920, 3:2, 1080p…)", text: $resolutionSearch)
++                .autocorrectionDisabled()
+             Picker("Resolution", selection: $entry.resolution) {
+                 ForEach(groups, id: \.title) { group in
+-                    Section(group.title) {
+-                        ForEach(group.choices, id: \.value) { Text($0.label).tag($0.value) }
++                    let shown = group.choices.filter {
++                        $0.value == entry.resolution
++                            || ResolutionChoices.matches(resolutionSearch, choice: $0, groupTitle: group.title)
++                    }
++                    if !shown.isEmpty {
++                        Section(group.title) {
++                            ForEach(shown, id: \.value) { Text($0.label).tag($0.value) }
++                        }
+                     }
+                 }
+                 // The screen's shape at 480 lines, which MetalFX 1.5× brings to 720.
+@@ -4541,6 +4650,31 @@ struct LibraryDetail: View {
+                     Text(saved.label).tag(entry.resolution)
+                 }
+             }
++            // fix25: custom size + pixel load of the current choice.
++            HStack {
++                TextField("Width", text: $customWidth).keyboardType(.numberPad)
++                Text("×")
++                TextField("Height", text: $customHeight).keyboardType(.numberPad)
++                Button("Use custom") {
++                    // fix25: axis, total-pixel and overflow checks
++                    // (Int64 product, capped at 4K pixels for 8 GB).
++                    if let w = Int(customWidth), let h = Int(customHeight),
++                       (320...3840).contains(w), (240...2160).contains(h),
++                       Int64(w) * Int64(h) <= Int64(3840) * Int64(2160) {
++                        entry.resolution = "\(w)x\(h)"; customError = nil
++                    } else {
++                        customError = "Width 320-3840, height 240-2160, total at most 3840×2160 pixels."
++                    }
++                }
++            }
++            if let customError {
++                Text(customError).font(.caption).foregroundStyle(.red)
++            }
++            if let parts = Optional(entry.resolution.lowercased().split(separator: "x").compactMap { Int($0) }),
++               parts.count == 2 {
++                Text("Current \(parts[0])×\(parts[1]) · \(ResolutionChoices.loadPercent(parts[0], parts[1]))% of 1080p pixels (load hint, not frame rate).")
++                    .font(.caption).foregroundStyle(.secondary)
++            }
+             Picker("Aspect & scaling", selection: Binding(get: { entry.displayMode.rawValue }, set: { entry.display = $0 })) {
+                 ForEach(DisplayMode.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
+             }
+@@ -4595,6 +4729,7 @@ struct LibraryDetail: View {
+                 onReset: { entry.displayHorizontalWindow = 1.0 }
+             )
+             Button("Reset all (100%)") {
++                entry.fillBalance = nil
+                 entry.displayZoom = nil
+                 entry.displayVerticalCompleteness = nil
+                 entry.displayHorizontalCompleteness = nil
+@@ -4605,7 +4740,36 @@ struct LibraryDetail: View {
+             Toggle("Unity: lock 16:9", isOn: Binding(get: { entry.effectiveUnityLockAspect }, set: { entry.unityLockAspect = $0 ? true : nil }))
+             Text("Unity only. Resolution and window sliders change size only, ratio stays 16:9 so nothing is cropped inside the game. Bars remain. Restart to apply.").font(.caption).foregroundStyle(.secondary)
+             Toggle("Blurred background fill", isOn: Binding(get: { entry.effectiveBlurFill }, set: { entry.blurFill = $0 ? true : nil }))
+-            Text("Fills the black bars with a blurred copy of the picture. No crop, no distortion.").font(.caption).foregroundStyle(.secondary)
++            Text("Fills any remaining bars with the game's blurred cover picture (static, cached). No cover = plain black.").font(.caption).foregroundStyle(.secondary)
++            // fix25: fill the screen, no bars, balance stretch vs crop.
++            Toggle("Fill screen (no bars)", isOn: Binding(get: { entry.effectiveFillScreen }, set: { entry.fillScreen = $0 ? nil : false }))
++            LabeledContent("Fill balance \(Int((entry.effectiveFillBalance * 100).rounded()))%") {
++                Slider(value: Binding(get: { entry.effectiveFillBalance },
++                                      set: { entry.fillBalance = abs($0 - 0.5) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }),
++                       in: 0...1, step: 0.01)
++            }
++            Text("Left = stretch only (complete picture, characters taller). Right = crop only (no distortion, sides cut). Middle splits both. Applies at once in game; completeness sliders do not stack on balance.").font(.caption).foregroundStyle(.secondary)
++            if let parts = Optional(entry.resolution.lowercased().split(separator: "x").compactMap { Int($0) }),
++               parts.count == 2, parts[1] > 0 {
++                let preview = GameSurfaceLayout.balancePreview(
++                    shapeAspect: Double(parts[0]) / Double(parts[1]),
++                    screenAspect: ResolutionChoices.aspect(ResolutionChoices.screen),
++                    balance: entry.effectiveFillBalance)
++                Text(String(format: "At this balance: about %.0f%% distortion, %.0f%% cropped in total (half per side). Selected size above; the actual output size is shown in the session menu and heat log.", preview.distortionPercent, preview.cropPercent))
++                    .font(.caption).foregroundStyle(.secondary)
++            }
++            Button("Restore complete picture") {
++                entry.fillScreen = false
++                entry.displayZoom = nil
++                entry.displayVerticalCompleteness = nil
++                entry.displayHorizontalCompleteness = nil
++            }
++            Toggle("Original scaling (heat comparison)", isOn: Binding(get: { entry.effectiveOriginalScaling }, set: { entry.migrateOriginalDisplayPath(); entry.originalScaling = $0 ? true : nil }))
++            Toggle("Original launch arguments (heat comparison)", isOn: Binding(get: { entry.effectiveOriginalLaunchArgs }, set: { entry.migrateOriginalDisplayPath(); entry.originalLaunchArgs = $0 ? true : nil }))
++            Toggle("Original window size (heat comparison)", isOn: Binding(get: { entry.effectiveOriginalWindowSize }, set: { entry.migrateOriginalDisplayPath(); entry.originalWindowSize = $0 ? true : nil }))
++            Text("Three separate switches so heat can be blamed on one change at a time: scaling = letterbox, no fill or blur (immediate); launch arguments = no Unity size arguments; window size = no forced window size. Restart the game for the last two.").font(.caption).foregroundStyle(.secondary)
++            Toggle("Heat diagnostics log", isOn: Binding(get: { entry.effectiveHeatDiagnostics }, set: { entry.heatDiagnostics = $0 ? true : nil }))
++            Text("Logs thermal state, refresh rate, actual render size and display settings every 5 seconds while playing. For comparing heat between settings.").font(.caption).foregroundStyle(.secondary)
+             Toggle("Unity: 4:3 window (experimental)", isOn: Binding(get: { entry.effectiveUnityCanvasExpand }, set: { entry.unityCanvasExpand = $0 ? true : nil }))
+             Text("Unity only, restart to apply. Game window becomes 4:3 and overrides the 16:9 lock. The game may crop or show empty edges.").font(.caption).foregroundStyle(.secondary)
+             // Every setting here is the Desktop's too: its programs present through
+@@ -6373,8 +6537,50 @@ struct LibraryHUD: View {
+                 SessionTweakSlider(title: "Horizontal window", value: $model.displayHorizontalWindow,
+                                    preview: model.sessionWindowPreview)
+                 Text("Changes the game window size. The effect depends on the game. Restart the game to apply. Non-native ratios may be cropped by the game itself (common with Unity).").font(.caption).foregroundStyle(.secondary)
++                Toggle("Fill screen (no bars)", isOn: $model.fillScreen)
++                LabeledContent("Fill balance \(Int((model.fillBalance * 100).rounded()))%") {
++                    Slider(value: $model.fillBalance, in: 0...1, step: 0.01)
++                }
++                Text("Left = stretch (complete, taller), right = crop (undistorted, sides cut), middle splits both. Off above = original letterbox. Applies at once.").font(.caption).foregroundStyle(.secondary)
++                if let entry = model.activeEntry {
++                    // GPT review: preview from the final display
++                    // rect and the actual display area (Zoom
++                    // included), not the preset or screen aspect;
++                    // the preset estimate is only the fallback
++                    // before the live view exists.
++                    let drawable = MetalHostView.shared.metalLayer.drawableSize
++                    if let live = MetalBackedView.currentRectAndBounds(), drawable.height > 0 {
++                        let preview = GameSurfaceLayout.rectPreview(
++                            rect: live.rect, bounds: live.bounds,
++                            shapeAspect: Double(drawable.width / drawable.height))
++                        Text(String(format: "Selected %@ · actual output %.0f×%.0f · about %.0f%% distortion, %.0f%% cropped left/right, %.0f%% cropped top/bottom (actual display rect, Zoom included).", entry.resolution, drawable.width, drawable.height, preview.distortionPercent, preview.cropXPercent, preview.cropYPercent))
++                            .font(.caption).foregroundStyle(.secondary)
++                    } else {
++                        let parts = entry.resolution.lowercased().split(separator: "x").compactMap { Int($0) }
++                        let shapeAspect = drawable.height > 0
++                            ? Double(drawable.width / drawable.height)
++                            : (parts.count == 2 && parts[1] > 0 ? Double(parts[0]) / Double(parts[1]) : 16.0 / 9)
++                        let preview = GameSurfaceLayout.balancePreview(
++                            shapeAspect: shapeAspect,
++                            screenAspect: ResolutionChoices.aspect(ResolutionChoices.screen),
++                            balance: model.fillBalance)
++                        Text(String(format: "Selected %@ · actual output %.0f×%.0f · about %.0f%% distortion, %.0f%% cropped total (estimate).", entry.resolution, drawable.width, drawable.height, preview.distortionPercent, preview.cropPercent))
++                            .font(.caption).foregroundStyle(.secondary)
++                    }
++                }
++                Button("Restore complete picture") {
++                    model.fillScreen = false
++                    model.displayZoom = 1.0
++                    model.displayVerticalCompleteness = 1.0
++                    model.displayHorizontalCompleteness = 1.0
++                }
++                Toggle("Original scaling (heat comparison)", isOn: $model.originalScaling)
++                Toggle("Original launch arguments (heat, restart)", isOn: $model.originalLaunchArgs)
++                Toggle("Original window size (heat, restart)", isOn: $model.originalWindowSize)
+                 Toggle("Blurred background fill", isOn: $model.blurFill)
++                Toggle("Heat diagnostics log", isOn: $model.heatDiagnostics)
+                 Button("Reset all (100%)") {
++                    model.fillBalance = 0.5
+                     model.displayZoom = 1.0
+                     model.displayVerticalCompleteness = 1.0
+                     model.displayHorizontalCompleteness = 1.0
+diff --git a/tests/host/check-pointer-geometry.py b/tests/host/check-pointer-geometry.py
+index 83f4cd6..8fef5b9 100644
+--- a/tests/host/check-pointer-geometry.py
++++ b/tests/host/check-pointer-geometry.py
+@@ -54,10 +54,16 @@ final class MetalBackedView: UIView {
+     var aspect = CGSize.zero
+     var mode = DisplayMode.fit
+     var zoom: CGFloat = 1.0
++    var vzoom: CGFloat = 1.0
++    var hzoom: CGFloat = 1.0
++    var balance: CGFloat?
+     func guestSize() -> CGSize { size }
+     func drawableAspect() -> CGSize { aspect }
+     func effectiveDisplayMode() -> DisplayMode { mode }
+     func effectiveDisplayZoom() -> CGFloat { zoom }
++    func effectiveVerticalZoom() -> CGFloat { vzoom }
++    func effectiveHorizontalZoom() -> CGFloat { hzoom }
++    func effectiveFillBalance() -> CGFloat? { balance }
+     POINTER_RECT
+     GAME_RECT
+     func convert(_ point: CGPoint, to: Any?) -> CGPoint {
+@@ -169,8 +175,10 @@ for size in [CGSize(width: 1280, height: 720), CGSize(width: 1600, height: 1200)
+             expect(point(CGPoint(x: view.bounds.maxX, y: view.bounds.maxY)), (maxX, maxY), "letterbox bottom-right")
+         }
+         if mode == .fill {
+-            let cropped = point(.zero)
+-            assert(cropped.0 > 0 || cropped.1 > 0, "Fill's visible corner is inside the cropped surface")
++            // fix9/fix25: rect() ignores mode without balance, so Fill
++            // letterboxes like Fit; cropping only happens through the
++            // fill-balance path tested below.
++            expect(point(.zero), (0, 0), "Fill without balance letterboxes")
+         }
+     }
+ }
+@@ -188,6 +196,39 @@ view.zoom = 0.5
+ let shrinkFrame = GameSurfaceLayout.rect(guest: view.size, aspect: view.aspect, bounds: view.bounds, mode: view.mode, zoom: view.zoom)
+ assert(abs(shrinkFrame.width - fitFrame.width * 0.5) < 1e-6 && abs(shrinkFrame.midX - fitFrame.midX) < 1e-6 && abs(shrinkFrame.midY - fitFrame.midY) < 1e-6)
+ view.zoom = 1.0
++// fix25 fill balance: 0 = stretch complete, 0.5 = split, 1 = crop.
++// Corners/centre/25%/75% of the visible bounds must invert through
++// the final displayed rect, with a non-zero client origin kept.
++view.size = CGSize(width: 1920, height: 1280)
++view.aspect = CGSize(width: 1920, height: 1280)
++clientRect = CGRect(x: 37, y: 51, width: 1920, height: 1280)
++for t in [CGFloat(0), 0.5, 1] {
++    view.balance = t
++    let frame = view.gameRect()
++    assert(frame.width >= view.bounds.width - 1e-6 && frame.height >= view.bounds.height - 1e-6,
++           "balance \(t) fills both axes, no bars")
++    for (fx, fy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0),
++                     (0.5, 0.5), (0.25, 0.75), (0.75, 0.25)] {
++        let p = CGPoint(x: view.bounds.minX + view.bounds.width * fx,
++                        y: view.bounds.minY + view.bounds.height * fy)
++        let gx = min(max((p.x - frame.minX) * 1920 / frame.width, 0), 1919)
++        let gy = min(max((p.y - frame.minY) * 1280 / frame.height, 0), 1279)
++        expect(point(p), (Int32(37 + gx), Int32(51 + gy)), "balance \(t) at \(fx),\(fy)")
++    }
++    // Slider change takes effect on the next point, no restart.
++    expect(point(CGPoint(x: view.bounds.midX, y: view.bounds.midY)),
++           (37 + 960, 51 + 640), "balance \(t) centre")
++}
++// GPT review: fill zoom floor is 100%, zoom 90% must not reopen bars.
++view.balance = 0.5
++view.zoom = 0.9
++let floored = view.gameRect()
++assert(floored.width >= view.bounds.width - 1e-6 && floored.height >= view.bounds.height - 1e-6,
++       "balance with zoom 0.9 still fills, no bars")
++view.zoom = 1.0
++view.balance = nil
++clientRect = nil
++view.aspect = CGSize(width: 1920, height: 1080)
+ // A mode change must affect the next point without restarting input.
+ view.mode = .stretch
+ view.size = CGSize(width: 1280, height: 720)
