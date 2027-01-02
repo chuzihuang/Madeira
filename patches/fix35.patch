@@ -1,0 +1,185 @@
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index f6a3494..cf2ce99 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -651,12 +651,15 @@ struct LibraryEntry: Codable, Identifiable {
+     }
+     /// Fill fields a native/web session starts with for the mode:
+     /// complete = letterbox; equalFill = fill, crop only (balance
+-    /// 1); stretchFill = fill with the saved balance (default
+-    /// stretch only, balance 0, when none was chosen).
++    /// 1); stretchFill = fill with the saved balance. fix35: a nil
++    /// balance is the stored form of 50% (the sentinel every save
++    /// path used), NOT stretch-only 0 -- the picker writes an
++    /// explicit 0 for stretch-only, so nil here means 0.5. Reading
++    /// it as 0 turned a saved 50% into 0% on the next start.
+     var nativeSessionFill: (screen: Bool, balance: Double) {
+         switch effectiveNativeDisplayMode {
+         case "equalFill": return (true, 1.0)
+-        case "stretchFill": return (true, fillBalance ?? 0)
++        case "stretchFill": return (true, fillBalance ?? 0.5)
+         default: return (false, effectiveFillBalance)
+         }
+     }
+@@ -1371,12 +1374,18 @@ final class LibraryModel: ObservableObject {
+         blurFill = entry.effectiveBlurFill
+         fillScreen = entry.effectiveFillScreen
+         fillBalance = entry.effectiveFillBalance
+-        // fix34: a chosen native display mode (complete / equalFill
+-        // / stretchFill) drives the web surface (MV/MZ/Tyrano);
+-        // unchosen keeps the pre-fix34 fill defaults exactly.
++        // fix34/fix35: the chosen three-mode display drives the web
++        // surface (MV/MZ/Tyrano) through fillScreen/fillBalance,
++        // which RPGWebHostView now actually applies (fix34 set the
++        // fields but the web layout ignored them). Unchosen keeps
++        // the pre-fix34 web letterbox: complete, bars allowed --
++        // effectiveFillScreen defaults true for Wine and must not
++        // suddenly fill web games that never chose a mode.
+         if entry.nativeDisplayMode != nil {
+             let fill = entry.nativeSessionFill
+             fillScreen = fill.screen; fillBalance = fill.balance
++        } else {
++            fillScreen = false
+         }
+         LogStore.shared.log("[native] engine=\(entry.engineKind) route=web display=\(entry.effectiveNativeDisplayMode)")
+         heatDiagnostics = entry.effectiveHeatDiagnostics
+@@ -1398,7 +1407,10 @@ final class LibraryModel: ObservableObject {
+             entry.displayHorizontalCompleteness = abs(displayHorizontalCompleteness - 1.0) > 0.005 ? (displayHorizontalCompleteness * 100).rounded() / 100 : nil
+             entry.blurFill = blurFill ? true : nil
+             entry.fillScreen = fillScreen ? nil : false
+-            entry.fillBalance = abs(fillBalance - 0.5) > 0.005 ? (fillBalance * 100).rounded() / 100 : nil
++            // fix35: save the balance explicitly, 50% included.
++            // nil was the 50% sentinel and stretchFill read it back
++            // as 0% after a restart.
++            entry.fillBalance = (fillBalance * 100).rounded() / 100
+             entry.nativeDisplayMode = LibraryEntry.nativeDisplayMode(
+                 fillScreen: fillScreen, fillBalance: fillBalance)
+             entry.heatDiagnostics = heatDiagnostics ? true : nil
+@@ -2605,7 +2617,11 @@ final class LibraryModel: ObservableObject {
+                 entry.displayHorizontalCompleteness = abs(displayHorizontalCompleteness - 1.0) > 0.005 ? (displayHorizontalCompleteness * 100).rounded() / 100 : nil
+                 entry.blurFill = blurFill ? true : nil
+                 entry.fillScreen = fillScreen ? nil : false
+-                entry.fillBalance = abs(fillBalance - 0.5) > 0.005 ? (fillBalance * 100).rounded() / 100 : nil
++                // fix35: with a native mode chosen, 50% is a real
++                // choice and is saved explicitly (see endWebSession).
++                entry.fillBalance = entry.nativeDisplayMode != nil
++                    ? (fillBalance * 100).rounded() / 100
++                    : (abs(fillBalance - 0.5) > 0.005 ? (fillBalance * 100).rounded() / 100 : nil)
+                 if entry.nativeDisplayMode != nil {
+                     entry.nativeDisplayMode = LibraryEntry.nativeDisplayMode(
+                         fillScreen: fillScreen, fillBalance: fillBalance)
+@@ -5381,7 +5397,10 @@ struct LibraryDetail: View {
+             Toggle("Fill screen (no bars)", isOn: Binding(get: { entry.effectiveFillScreen }, set: { entry.fillScreen = $0 ? nil : false }))
+             LabeledContent(String(format: L("Fill balance %lld%%"), Int((entry.effectiveFillBalance * 100).rounded()))) {
+                 Slider(value: Binding(get: { entry.effectiveFillBalance },
+-                                      set: { entry.fillBalance = abs($0 - 0.5) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }),
++                                      // fix35: keep an explicit 50% when a
++                                      // native mode is chosen (nil read
++                                      // back as 0% in stretchFill).
++                                      set: { entry.fillBalance = entry.nativeDisplayMode != nil || abs($0 - 0.5) > 0.005 ? ($0 * 100).rounded() / 100 : nil }),
+                        in: 0...1, step: 0.01)
+             }
+             Text("Left = stretch only (complete picture, characters taller). Right = crop only (no distortion, sides cut). Middle splits both. Applies at once in game; completeness sliders do not stack on balance.").font(.caption).foregroundStyle(.secondary)
+diff --git a/app/Madeira/RPGWebRunner.swift b/app/Madeira/RPGWebRunner.swift
+index bc69d26..f4a1a36 100644
+--- a/app/Madeira/RPGWebRunner.swift
++++ b/app/Madeira/RPGWebRunner.swift
+@@ -11,7 +11,12 @@ import WebKit
+ //
+ // Display: the web view's frame is GameSurfaceLayout.rect with the entry's
+ // chosen resolution as the shape, so Zoom and the two completeness sliders
+-// act on it exactly as on a Wine game, at once. The window sliders reshape
++// act on it exactly as on a Wine game, at once. fix35: the three native
++// display modes (complete / equalFill / stretchFill) act here too, through
++// the session fillScreen/fillBalance balance geometry -- fix34 set those
++// fields in beginWebSession but this layout never read them, so web games
++// always letterboxed. Complete = fill off (letterbox); equalFill = balance
++// 1 (crop only); stretchFill = balance slider (stretch/crop split). The window sliders reshape
+ // the guest for Wine; here they only change the shape the page is fitted
+ // to on the next start. No virtual buttons are drawn: hardware keyboard
+ // (arrows/Z/X native, WASD remapped in JS) and mouse/touch clicks go
+@@ -104,7 +109,9 @@ struct RPGWebView: View {
+                                 shape: shape,
+                                 zoom: library.displayZoom,
+                                 vertical: library.displayVerticalCompleteness,
+-                                horizontal: library.displayHorizontalCompleteness)
++                                horizontal: library.displayHorizontalCompleteness,
++                                fillScreen: library.fillScreen,
++                                fillBalance: library.fillBalance)
+                 VStack {
+                     HStack(spacing: 10) {
+                         Button {
+@@ -136,7 +143,11 @@ struct RPGWebView: View {
+                                                value: $library.displayVerticalCompleteness)
+                             SessionTweakSlider(title: "Horizontal completeness",
+                                                value: $library.displayHorizontalCompleteness)
+-                            Text("Lower completeness to narrow that side and bring edges in; raising past full-screen only crops. Applies at once.")
++                            Toggle("Fill screen (no bars)", isOn: $library.fillScreen)
++                            LabeledContent("Fill balance \(Int((library.fillBalance * 100).rounded()))%") {
++                                Slider(value: $library.fillBalance, in: 0...1, step: 0.01)
++                            }
++                            Text("Complete = fill off. Equal fill = fill on, balance 100%. Stretch fill = fill on, balance below 100%. Lower completeness to narrow that side and bring edges in; raising past full-screen only crops. Applies at once, saved per game.")
+                                 .font(.caption).foregroundStyle(.secondary)
+                             Button("Reset all (100%)") {
+                                 library.displayZoom = 1.0
+@@ -198,16 +209,21 @@ private struct RPGWebContainer: UIViewRepresentable {
+     let zoom: Double
+     let vertical: Double
+     let horizontal: Double
++    // fix35: three-mode display for web games.
++    let fillScreen: Bool
++    let fillBalance: Double
+ 
+     func makeUIView(context: Context) -> RPGWebHostView {
+         let host = RPGWebHostView(session: session)
+         LibraryModel.shared.webHost = host
+-        host.apply(shape: shape, zoom: zoom, vertical: vertical, horizontal: horizontal)
++        host.apply(shape: shape, zoom: zoom, vertical: vertical, horizontal: horizontal,
++                   fillScreen: fillScreen, fillBalance: fillBalance)
+         return host
+     }
+ 
+     func updateUIView(_ host: RPGWebHostView, context: Context) {
+-        host.apply(shape: shape, zoom: zoom, vertical: vertical, horizontal: horizontal)
++        host.apply(shape: shape, zoom: zoom, vertical: vertical, horizontal: horizontal,
++                   fillScreen: fillScreen, fillBalance: fillBalance)
+     }
+ }
+ 
+@@ -216,6 +232,8 @@ final class RPGWebHostView: UIView, WKScriptMessageHandler {
+     private var webView: WKWebView!
+     private var shape = CGSize(width: 1280, height: 720)
+     private var zoom = 1.0, vertical = 1.0, horizontal = 1.0
++    // fix35: complete = fillScreen false; equal/stretch = balance.
++    private var fillScreen = false, fillBalance = 0.5
+ 
+     init(session: RPGWebSession) {
+         self.session = session
+@@ -256,17 +274,25 @@ final class RPGWebHostView: UIView, WKScriptMessageHandler {
+         if window != nil { webView.becomeFirstResponder() }
+     }
+ 
+-    func apply(shape: CGSize, zoom: Double, vertical: Double, horizontal: Double) {
++    func apply(shape: CGSize, zoom: Double, vertical: Double, horizontal: Double,
++               fillScreen: Bool, fillBalance: Double) {
+         self.shape = shape; self.zoom = zoom; self.vertical = vertical; self.horizontal = horizontal
++        self.fillScreen = fillScreen; self.fillBalance = fillBalance
+         setNeedsLayout()
+     }
+ 
+     override func layoutSubviews() {
+         super.layoutSubviews()
++        // fix35: balance geometry is the three modes -- nil balance
++        // (complete) letterboxes exactly as before; balance 1 crops
++        // only (equalFill); below 1 splits stretch/crop
++        // (stretchFill). Completeness does not stack on balance,
++        // same as the Wine surface. Touches follow the transform.
+         let r = GameSurfaceLayout.rect(guest: shape, bounds: bounds, mode: .fit,
+                                        zoom: CGFloat(zoom),
+                                        verticalZoom: CGFloat(vertical),
+-                                       horizontalZoom: CGFloat(horizontal))
++                                       horizontalZoom: CGFloat(horizontal),
++                                       balance: fillScreen ? CGFloat(fillBalance) : nil)
+         // Keep the page's own size fixed and scale the view: a frame change
+         // would only make MV/MZ letterbox again. Touches follow the transform.
+         let base = GameSurfaceLayout.rect(guest: shape, bounds: bounds, mode: .fit)
