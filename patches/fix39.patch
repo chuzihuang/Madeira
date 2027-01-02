@@ -1,0 +1,358 @@
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 2a791bc..d6db770 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -3369,61 +3369,105 @@ enum OnlineCover {
+         LibraryModel.documents.appendingPathComponent("madeira-art/online-\(key(e)).jpg")
+     }
+     static func cached(_ e: LibraryEntry) -> UIImage? {
+-        let k = key(e); lock.lock(); let hit = images[k]; lock.unlock()
+-        if let hit { return hit }
++        let k = key(e)
++        if let hit = lock.withLock({ images[k] }) { return hit }
+         guard let img = UIImage(contentsOfFile: file(e).path) else { return nil }
+-        lock.lock(); images[k] = img; lock.unlock(); return img
++        lock.withLock { images[k] = img }; return img
++    }
++    /// fix39: the downloaded cover file for the zoomable grid's cache
++    /// (LibraryCoverCache.Source.entry), when it is already on disk.
++    static func cachedFile(_ e: LibraryEntry) -> (url: URL, key: String)? {
++        let f = file(e)
++        guard FileManager.default.fileExists(atPath: f.path) else { return nil }
++        return (f, "online-\(key(e))")
++    }
++    /// fix39: kick a fetch for callers that cannot await (the zoomable
++    /// grid); fetch itself de-duplicates and honours the miss record.
++    static func ensureFetch(_ e: LibraryEntry) {
++        guard cachedFile(e) == nil else { return }
++        Task { _ = await fetch(e) }
+     }
+     private static func norm(_ t: String) -> String { t.lowercased().filter { $0.isLetter || $0.isNumber } }
+-    private static func json(_ req: URLRequest) async -> [String: Any]? {
+-        guard let (d, r) = try? await URLSession.shared.data(for: req),
+-              (r as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+-        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
++    /// fix39: a lookup can miss for good (no such game) or fail for now
++    /// (cancelled, offline, rate-limited). Only a real miss may start the
++    /// 7-day no-retry record; a transient failure retries next time.
++    private enum Lookup { case url(URL), miss, transient }
++    private static func transient(_ error: Error) -> Bool {
++        guard let e = error as? URLError else { return true }
++        return [.cancelled, .notConnectedToInternet, .networkConnectionLost, .timedOut,
++                .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed].contains(e.code)
++    }
++    private static func json(_ req: URLRequest) async -> (dict: [String: Any]?, transient: Bool) {
++        do {
++            let (d, r) = try await URLSession.shared.data(for: req)
++            let code = (r as? HTTPURLResponse)?.statusCode ?? 0
++            guard code == 200 else { return (nil, code == 429 || code >= 500) }
++            return ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any], false)
++        } catch { return (nil, transient(error)) }
+     }
+-    private static func steamURL(_ name: String) async -> URL? {
++    private static func steamURL(_ name: String) async -> Lookup {
+         var c = URLComponents(string: "https://store.steampowered.com/api/storesearch/")!
+         c.queryItems = [.init(name: "term", value: name), .init(name: "l", value: "schinese"), .init(name: "cc", value: "CN")]
+-        guard let u = c.url, let j = await json(URLRequest(url: u)),
+-              let items = j["items"] as? [[String: Any]] else { return nil }
++        guard let u = c.url else { return .miss }
++        let (j, failed) = await json(URLRequest(url: u))
++        guard let items = j?["items"] as? [[String: Any]] else { return failed ? .transient : .miss }
+         let want = norm(name)
+         let pick = items.first { norm($0["name"] as? String ?? "") == want } ?? items.first
+-        guard let id = pick?["id"] as? Int else { return nil }
+-        return SteamCatalog.cover(id)
++        guard let id = pick?["id"] as? Int, let url = SteamCatalog.cover(id) else { return .miss }
++        return .url(url)
+     }
+-    private static func vndbURL(_ name: String) async -> URL? {
++    private static func vndbURL(_ name: String) async -> Lookup {
+         var req = URLRequest(url: URL(string: "https://api.vndb.org/kana/vn")!)
+         req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+         req.httpBody = try? JSONSerialization.data(withJSONObject: [
+             "filters": ["search", "=", name], "fields": "title, alttitle, image.url",
+             "sort": "searchrank", "results": 5])
+-        guard let j = await json(req), let rows = j["results"] as? [[String: Any]] else { return nil }
++        let (j, failed) = await json(req)
++        guard let rows = j?["results"] as? [[String: Any]] else { return failed ? .transient : .miss }
+         let want = norm(name)
+         let pick = rows.first { norm($0["title"] as? String ?? "") == want || norm($0["alttitle"] as? String ?? "") == want } ?? rows.first
+-        guard let img = pick?["image"] as? [String: Any], let u = img["url"] as? String else { return nil }
+-        return URL(string: u)
++        guard let img = pick?["image"] as? [String: Any], let u = img["url"] as? String,
++              let url = URL(string: u) else { return .miss }
++        return .url(url)
+     }
+     static func fetch(_ e: LibraryEntry) async -> UIImage? {
+         if let hit = cached(e) { return hit }
+         let k = key(e)
+         let missKey = "onlineCoverMiss.\(k)"
+         if Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: missKey) < 7 * 86400 { return nil }
+-        lock.lock(); let busy = running.contains(k); if !busy { running.insert(k) }; lock.unlock()
++        let busy = lock.withLock { let b = running.contains(k); if !b { running.insert(k) }; return b }
+         if busy { return nil }
+-        defer { lock.lock(); running.remove(k); lock.unlock() }
++        defer { lock.withLock { running.remove(k) } }
++        var sawTransient = false
+         for name in [e.displayName, e.title] where name.count >= 2 {
+-            for url in [await steamURL(name), await vndbURL(name)] {
+-                guard let url, let (d, r) = try? await URLSession.shared.data(from: url),
+-                      (r as? HTTPURLResponse)?.statusCode == 200, d.count > 10_000,
+-                      let img = UIImage(data: d) else { continue }
+-                let f = file(e)
+-                try? FileManager.default.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+-                try? d.write(to: f, options: .atomic)
+-                lock.lock(); images[k] = img; lock.unlock()
+-                LogStore.shared.log("[online-cover] \(e.title) -> \(url.host ?? "")")
+-                return img
+-            }
+-        }
+-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: missKey)
++            // fix39: sequential -- a Steam hit never queries VNDB.
++            var lookups: [Lookup] = [await steamURL(name)]
++            if case .url = lookups[0] {} else { lookups.append(await vndbURL(name)) }
++            for lookup in lookups {
++                switch lookup {
++                case .miss: continue
++                case .transient: sawTransient = true; continue
++                case .url(let url):
++                    do {
++                        let (d, r) = try await URLSession.shared.data(from: url)
++                        guard (r as? HTTPURLResponse)?.statusCode == 200, d.count > 10_000,
++                              let img = UIImage(data: d) else { continue }
++                        let f = file(e)
++                        try? FileManager.default.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
++                        try? d.write(to: f, options: .atomic)
++                        lock.withLock { images[k] = img }
++                        LogStore.shared.log("[online-cover] \(e.title) -> \(url.host ?? "")")
++                        return img
++                    } catch { if transient(error) { sawTransient = true } }
++                }
++            }
++            // A Steam miss under one name may still hit under the other;
++            // a transient failure is not a miss at all.
++            if Task.isCancelled { return nil }
++        }
++        if !sawTransient && !Task.isCancelled {
++            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: missKey)
++        }
+         return nil
+     }
+ }
+@@ -3835,8 +3879,10 @@ enum AmbientArtwork {
+                     .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path)
+             } else if let id = entry.steamID ?? entry.steamAppID, let url = SteamCatalog.cover(id) {
+                 image = await fetch(url)
+-            } else {
+-                image = AutoCover.image(for: entry)   // fix28
++            } else if let auto = AutoCover.image(for: entry) {   // fix28
++                image = auto
++            } else {   // fix39: same online cover the cards show
++                image = await OnlineCover.fetch(entry)
+             }
+         }
+         guard let image, image.size.width > 0 else { return nil }
+@@ -5145,8 +5191,52 @@ final class MadeiraDownloader: NSObject, ObservableObject, URLSessionDownloadDel
+     private var resumeData: Data?
+     private var archive: URL?
+     private var gameName = ""
++    private var requestURL: URL?
+     private var moved = false
+     private var background: BackgroundRun.Token?
++    /// fix39: bumped whenever a transfer is replaced, so a stale task's
++    /// callbacks can never touch the current download's state.
++    private var generation = 0
++
++    /// fix39: resume state on disk, so killing Madeira mid-download can
++    /// still continue (or restart) next run instead of losing the link.
++    private static var resumeFile: URL {
++        LibraryModel.documents.appendingPathComponent("madeira-downloads/resume-data.bin")
++    }
++    private func persistResume() {
++        let d = UserDefaults.standard
++        d.set(requestURL?.absoluteString, forKey: "madeiraDownload.link")
++        d.set(gameName, forKey: "madeiraDownload.name")
++        d.set(archive?.lastPathComponent, forKey: "madeiraDownload.archive")
++        if let resumeData, !resumeData.isEmpty {
++            try? FileManager.default.createDirectory(at: Self.resumeFile.deletingLastPathComponent(), withIntermediateDirectories: true)
++            try? resumeData.write(to: Self.resumeFile, options: .atomic)
++        } else { try? FileManager.default.removeItem(at: Self.resumeFile) }
++    }
++    private func clearResume() {
++        let d = UserDefaults.standard
++        for k in ["madeiraDownload.link", "madeiraDownload.name", "madeiraDownload.archive"] { d.removeObject(forKey: k) }
++        try? FileManager.default.removeItem(at: Self.resumeFile)
++    }
++    override init() {
++        super.init()
++        let d = UserDefaults.standard
++        guard let link = d.string(forKey: "madeiraDownload.link"), let url = URL(string: link),
++              let leaf = d.string(forKey: "madeiraDownload.archive") else { return }
++        requestURL = url
++        gameName = d.string(forKey: "madeiraDownload.name") ?? ""
++        archive = LibraryModel.documents.appendingPathComponent("madeira-downloads/" + leaf)
++        resumeData = try? Data(contentsOf: Self.resumeFile)
++        if resumeData?.isEmpty == true { resumeData = nil }
++        busy = true; paused = true
++        status = resumeData != nil ? "上次下载已暂停，可以继续。" : "上次下载中断，继续会重新下载。"
++    }
++    /// fix39: release the session (it retains its delegate) once a
++    /// transfer ends, pauses or is replaced.
++    private func releaseSession() {
++        session?.finishTasksAndInvalidate()
++        session = nil; task = nil
++    }
+ 
+     private static let netdiskHosts = ["pan.baidu.com", "pan.quark.cn", "pan.xunlei.com", "drive.uc.cn", "yun.baidu.com"]
+ 
+@@ -5181,17 +5271,20 @@ final class MadeiraDownloader: NSObject, ObservableObject, URLSessionDownloadDel
+         let folder = LibraryModel.documents.appendingPathComponent("madeira-downloads", isDirectory: true)
+         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+         archive = folder.appendingPathComponent(UUID().uuidString + (ext.isEmpty ? "" : "." + ext))
+-        resumeData = nil; moved = false
++        resumeData = nil; moved = false; requestURL = url
++        persistResume()
+         begin(URLRequest(url: url))
+         set("下载中…", busy: true, paused: false, progress: 0)
+         LogStore.shared.log("[download] start host=\(host) ext=\(ext)")
+     }
+ 
+     private func begin(_ request: URLRequest?) {
++        generation += 1
++        releaseSession()
+         let config = URLSessionConfiguration.default
+         config.waitsForConnectivity = true
+         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+-        if let resumeData { task = session?.downloadTask(withResumeData: resumeData) }
++        if let resumeData, !resumeData.isEmpty { task = session?.downloadTask(withResumeData: resumeData) }
+         else if let request { task = session?.downloadTask(with: request) }
+         task?.resume()
+         Task { @MainActor in
+@@ -5200,24 +5293,41 @@ final class MadeiraDownloader: NSObject, ObservableObject, URLSessionDownloadDel
+     }
+ 
+     func pause() {
+-        guard busy, !paused else { return }
+-        task?.cancel(byProducingResumeData: { [weak self] data in
+-            self?.resumeData = data
+-            self?.set("已暂停，可以继续。", paused: true)
++        guard busy, !paused, let task else { return }
++        let gen = generation
++        set("暂停中…", paused: true)
++        task.cancel(byProducingResumeData: { [weak self] data in
++            guard let self, self.generation == gen else { return }
++            // fix39: resume data can be nil (server cannot resume);
++            // continuing then restarts from the link instead of a
++            // dead 继续 button.
++            self.resumeData = (data?.isEmpty == false) ? data : nil
++            self.persistResume()
++            self.releaseSession()
++            self.set(self.resumeData != nil ? "已暂停，可以继续。" : "已暂停，这个链接不支持续传，继续会重新下载。", paused: true)
+         })
+         endBackground()
+     }
+ 
+     func resume() {
+-        guard busy, paused, resumeData != nil else { return }
+-        set("下载中…", paused: false)
+-        begin(nil)
++        guard busy, paused else { return }
++        if resumeData != nil {
++            set("下载中…", paused: false)
++            begin(nil)
++        } else if let requestURL {
++            moved = false
++            set("下载中…", paused: false, progress: 0)
++            begin(URLRequest(url: requestURL))
++        }
+     }
+ 
+     func cancel() {
+-        task?.cancel(); task = nil
++        generation += 1
++        task?.cancel()
++        releaseSession()
+         if let archive { try? FileManager.default.removeItem(at: archive) }
+-        resumeData = nil; moved = false
++        resumeData = nil; moved = false; requestURL = nil
++        clearResume()
+         endBackground()
+         set("已取消。", busy: false, paused: false, progress: 0)
+     }
+@@ -5231,16 +5341,17 @@ final class MadeiraDownloader: NSObject, ObservableObject, URLSessionDownloadDel
+ 
+     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+-        guard totalBytesExpectedToWrite > 0 else { return }
++        guard downloadTask === task, !paused, totalBytesExpectedToWrite > 0 else { return }
+         let done = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+         let mb = Double(totalBytesWritten) / 1_048_576, total = Double(totalBytesExpectedToWrite) / 1_048_576
+         set(String(format: "下载中 %.0f / %.0f MB", mb, total), progress: done)
+     }
+ 
+     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
++        guard downloadTask === task else { return }
+         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+         guard (200..<300).contains(status), let archive else {
+-            set("下载失败（HTTP \(status)）：这个链接可能要登录或已失效。", busy: false); return
++            set("下载失败（HTTP \(status)）：这个链接可能要登录或已失效。", busy: false, paused: false); return
+         }
+         try? FileManager.default.removeItem(at: archive)
+         do { try FileManager.default.moveItem(at: location, to: archive); moved = true }
+@@ -5248,17 +5359,32 @@ final class MadeiraDownloader: NSObject, ObservableObject, URLSessionDownloadDel
+     }
+ 
+     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
++        guard task === self.task else { return }   // fix39: stale transfer
+         if let error {
+-            if let data = (error as? URLError)?.downloadTaskResumeData {
++            if (error as? URLError)?.code == .cancelled {
++                // Our own pause/cancel; pause's completion owns the state.
++                if !paused { releaseSession() }
++                return
++            }
++            if let data = (error as? URLError)?.downloadTaskResumeData, !data.isEmpty {
+                 resumeData = data
+-                if !paused { set("下载中断，可以继续。", paused: true) }
+-            } else if (error as? URLError)?.code != .cancelled {
+-                set("下载失败：\(error.localizedDescription)", busy: false, paused: false)
+-                endBackground()
++                persistResume()
++                releaseSession()
++                set("下载中断，可以继续。", paused: true)
++            } else {
++                resumeData = nil
++                persistResume()   // link kept: 继续 restarts from scratch
++                releaseSession()
++                set("下载中断，继续会重新下载。", paused: true)
+             }
++            endBackground()
+             return
+         }
+-        guard moved, let archive else { return }
++        releaseSession()
++        guard moved, let archive else {
++            clearResume(); endBackground(); return
++        }
++        clearResume()
+         set("解压中…", progress: 1)
+         let name = gameName
+         Task.detached(priority: .userInitiated) { [weak self] in
+diff --git a/app/Madeira/LibraryCoverCache.swift b/app/Madeira/LibraryCoverCache.swift
+index be0b84d..e34a4ec 100644
+--- a/app/Madeira/LibraryCoverCache.swift
++++ b/app/Madeira/LibraryCoverCache.swift
+@@ -611,6 +611,13 @@ extension LibraryCoverCache.Source {
+         if let auto = AutoCover.found(for: entry) {
+             return Self(key: auto.key, file: auto.url, urls: [])
+         }
++        // fix39: the zoomable grid gets the same online cover as the
++        // sidebar/list; a fetch is kicked off when none is cached yet
++        // (it shows on the next grid rebuild once downloaded).
++        if let online = OnlineCover.cachedFile(entry) {
++            return Self(key: online.key, file: online.url, urls: [])
++        }
++        OnlineCover.ensureFetch(entry)
+         return nil
+     }
+ 
