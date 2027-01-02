@@ -1,0 +1,215 @@
+name: iPad engines
+
+# 放在默认分支 .github/workflows/ 下。只手动运行，保留原有的 Ren'Py 源码实验。
+# 三个任务互相独立。只生成构建材料，不修改 Madeira、不签名、不发布 IPA。
+# 仅用于 iPhone / iPad 真机。macOS 任务会占用对应的 Actions 额度。
+on:
+  workflow_dispatch:
+    inputs:
+      mkxp_mode:
+        description: 'mkxp v46 · prebuilt 下载校验 / source 真机编译 / off 跳过'
+        type: choice
+        required: true
+        default: prebuilt
+        options: [prebuilt, source, 'off']
+      fetch_renios:
+        description: "下载并校验 Ren'Py 8.3.7 官方 Renios（预编译）"
+        type: boolean
+        default: true
+      build_krkr2:
+        description: '实验 · 源码编译 KrKr2 的 iOS Framework 二进制（需另行封装、签名）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  renios:
+    name: Renios 8.3.7 · official prebuilt
+    if: inputs.fetch_renios
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download and verify the official iOS support archive
+        run: |
+          set -euo pipefail
+          zip=renpy-8.3.7-renios.zip
+          curl -fsSL --retry 3 -o "$zip" "https://www.renpy.org/dl/8.3.7/$zip"
+          # https://www.renpy.org/dl/8.3.7/checksums.txt
+          echo "5b36af73640f2cb9ec68b5c2d90fc34ab2ac6832af45fd97c4c852e316ac779d  $zip" | sha256sum -c -
+          unzip -tq "$zip"
+          unzip -Z1 "$zip" > files.txt
+          for lib in librenpy.a librenpython.a libpython3.9.a libSDL2.a; do
+            grep -Fx "renios/prototype/prebuilt/release/$lib" files.txt
+          done
+          grep -Fx 'renios/prototype/prototype.xcodeproj/project.pbxproj' files.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: renios-8.3.7-official
+          path: renpy-8.3.7-renios.zip
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  mkxp:
+    name: mkxp v46 · iphoneos · ${{ inputs.mkxp_mode }}
+    if: inputs.mkxp_mode != 'off'
+    runs-on: ${{ inputs.mkxp_mode == 'source' && 'macos-26' || 'ubuntu-24.04' }}
+    timeout-minutes: 150
+    env:
+      MKXP_SHA: a279cf064934664a5e0226e10adf3d9bf20943e4
+      MODE: ${{ inputs.mkxp_mode }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Fetch pinned mkxp and matching ANGLE
+        if: inputs.mkxp_mode == 'prebuilt'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o engine.tar.gz \
+            https://github.com/mateo-m/mkxp-z-apple-mobile/releases/download/v46/mkxp-z-ios.tar.gz
+          echo 'e85b874d5983000d4f205f533d6278f438808f8db3972d9c317f3378fd6088c3  engine.tar.gz' | sha256sum -c -
+          # v46 的 LINK 需要这三个静态库，版本来自 MANIFEST，摘要来自 deps/common.make。
+          curl -fsSL --retry 3 -o angle.tar.gz \
+            https://github.com/mateo-m/empo-deps/releases/download/angle-2026-12-31/angle-apple-prebuilt.tar.gz
+          echo '109664af7485374af92829cee2db3f6d54add2c212ce168f26f218858234de7b  angle.tar.gz' | sha256sum -c -
+          mkdir -p deps/ANGLE
+          tar -xzf angle.tar.gz -C deps/ANGLE iphoneos
+          for file in LICENSE COPYING ADDITIONAL-TERMS.md; do
+            curl -fsSL --retry 3 -o "$file" \
+              "https://raw.githubusercontent.com/mateo-m/mkxp-z-apple-mobile/$MKXP_SHA/$file"
+          done
+
+      - name: Check out the exact v46 engine source
+        if: inputs.mkxp_mode == 'source'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mateo-m/mkxp-z-apple-mobile
+          ref: ${{ env.MKXP_SHA }}
+          persist-credentials: false
+      - name: Select Xcode using the pinned engine's action
+        if: inputs.mkxp_mode == 'source'
+        uses: ./.github/actions/xcode
+      - name: Build dependencies, the engine and three Ruby bindings
+        if: inputs.mkxp_mode == 'source'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$MKXP_SHA"
+          df -h .
+          xcrun --sdk iphoneos --show-sdk-version
+          git -c url.https://github.com/.insteadOf=git@github.com: \
+            submodule update --init --depth 1 hmode7 deps/sources
+          brew install automake autoconf libtool pkg-config bison
+          command -v cmake >/dev/null || brew install cmake
+          tools/build-deps-ios.sh iphoneos
+          tools/build-engine-ios.sh --sdk iphoneos
+      - name: Package only the device slice with upstream checks
+        if: inputs.mkxp_mode == 'source'
+        run: |
+          set -euo pipefail
+          # v46 打包脚本原来要求三个 SDK。只调打包范围，保留 otool、Ruby 和许可检查。
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tools/package-ios.sh')
+          s = p.read_text()
+          devices = 'SDKS="iphoneos iphonesimulator macosx"'
+          mac = 'cat >"$STAGE/macosx/LINK" <<LINK\n'
+          if s.count(devices) != 1 or s.count(mac) != 1:
+              raise SystemExit("Unexpected packaging script layout")
+          left, right = s.split(mac)
+          _, right = right.split('\nLINK\n', 1)
+          s = (left + right).replace(devices, 'SDKS="iphoneos"')
+          p.write_text(s.replace('#!/bin/sh\n', '#!/bin/sh\n# Local edit for iOS device packaging only.\n', 1))
+          PY
+          tools/package-ios.sh --tag v46-iphoneos-local --out "$PWD/engine.tar.gz"
+
+      - name: Check and bundle iPad libraries, resources, bridge and notices
+        run: |
+          set -euo pipefail
+          mkdir -p kit/notices out
+          tar -xzf engine.tar.gz -C kit MANIFEST LINK licenses.json include assets iphoneos
+          grep -Fx "commit=$MKXP_SHA" kit/MANIFEST
+          grep -Fx 'angle=angle-2026-12-31' kit/MANIFEST
+          grep -Fx 'rgss_mask=7' kit/MANIFEST
+          cp LICENSE COPYING ADDITIONAL-TERMS.md kit/notices/
+          for name in ANGLE EGL GLESv2; do
+            cp "deps/ANGLE/iphoneos/lib/lib${name}_static.a" kit/iphoneos/lib/
+          done
+          for file in LINK licenses.json include/app_bridge.h assets/SoundFonts/GeneralUser-GS.sf2 \
+            iphoneos/lib/{libmkxpz-core.a,libSDL2.a,mkxp18-merged.o,mkxp19-merged.o,mkxp31-merged.o} \
+            iphoneos/lib/lib{ANGLE,EGL,GLESv2}_static.a; do
+            test -s "kit/$file" || { echo "::error::Missing $file"; exit 1; }
+          done
+          test -d kit/iphoneos/ruby-stdlib/3.1.0
+          file kit/iphoneos/lib/mkxp31-merged.o | grep -i 'arm64'
+          {
+            echo "Origin: https://github.com/mateo-m/mkxp-z-apple-mobile/tree/$MKXP_SHA"
+            echo "Local device bundle ($MODE). Only iphoneos is included. Matching ANGLE is in iphoneos/lib."
+            echo "Use the LINK flags relative to iphoneos/. Bundle assets/ as Assets.bundle and iphoneos/ruby-stdlib/ as Ruby/."
+            echo "See include/app_bridge.h, notices/ and licenses.json. This workflow has not linked the Madeira host."
+          } > kit/README.txt
+          archive="mkxp-v46-iphoneos-$MODE.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "out/$archive" -C kit .
+          (cd out && shasum -a 256 "$archive" > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mkxp-v46-iphoneos-${{ inputs.mkxp_mode }}
+          path: out/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  krkr2:
+    name: KrKr2 · experimental iOS framework input
+    if: inputs.build_krkr2
+    runs-on: macos-15
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Project-Shinkirou/krkr2
+          ref: 3abb89c0399c909f4a47cf53e34625f15df4ea40
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Build the iOS device adapter and verify its install name and exports
+        run: |
+          set -euo pipefail
+          df -h .
+          xcrun --sdk iphoneos --show-sdk-version
+          python -B .shinki/core-ci.py --target aarch64-apple-ios --mode signed-input \
+            --out "$RUNNER_TEMP/shinki-native-report"
+      - name: Collect the verified binary for later framework packaging
+        run: |
+          set -euo pipefail
+          mkdir -p deliver
+          python -B - <<'PY'
+          import os, runpy, shutil
+          from pathlib import Path
+          api = runpy.run_path('.shinki/core-ci.py')
+          receipt = Path(os.environ['RUNNER_TEMP']) / 'shinki-native-report/cargo.jsonl'
+          library, _ = api['cargo_report'](receipt, 'aarch64-apple-ios', 'signed-input')
+          shutil.copy2(library, 'deliver/krkr2')
+          PY
+          test -s deliver/krkr2
+          xcrun lipo deliver/krkr2 -verify_arch arm64
+          xcrun otool -L deliver/krkr2 > deliver/dependencies.txt
+          cp LICENSE MODIFICATIONS.md deliver/
+          cp -R licenses deliver/
+          git rev-parse HEAD > deliver/source-commit.txt
+          echo 'Binary input for @rpath/krkr2.framework/krkr2. Requires ShinkiEMU ABI integration, framework packaging and app signing.' > deliver/README.txt
+          tar -czf krkr2-iphoneos-input.tar.gz -C deliver .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: krkr2-iphoneos-input
+          path: krkr2-iphoneos-input.tar.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
