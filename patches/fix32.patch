@@ -1,0 +1,155 @@
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 442057b..5f1a7d6 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -237,6 +237,11 @@ struct LibraryEntry: Codable, Identifiable {
+     /// fix25 fill balance 0...1 (nil = 0.5): 0 = stretch only
+     /// (complete, distorted), 1 = crop only (undistorted, edges cut).
+     var fillBalance: Double?
++    /// fix32 native-engine display mode: "complete" (default,
++    /// complete + undistorted, bars allowed), "fill" (fill screen,
++    /// balance slider), "undistorted" (fill by crop only).
++    /// Wine games keep fillScreen/fillBalance as before.
++    var nativeDisplayMode: String?
+     /// fix25 heat diagnostics logging every 5 s (nil = off).
+     var heatDiagnostics: Bool?
+     /// fix25 original-path heat controls, split (GPT review) so a
+@@ -541,6 +546,47 @@ struct LibraryEntry: Codable, Identifiable {
+               let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return nil }
+         return FileManager.default.fileExists(atPath: url.path) ? nil : url.lastPathComponent
+     }
++    /// fix32: native Ren'Py routing (step 1). The engine itself is a
++    /// prebuilt RenPyEngine.framework (Ren'Py 8.3.x, Python+SDL2,
++    /// built with official renpy-build on Ubuntu; Codemagic's Mac
++    /// cannot build it). Until that framework is bundled this always
++    /// reports unavailable and Ren'Py games keep the fix31 Wine +
++    /// angle2 path, so this step changes no launch behaviour.
++    /// Opt out per game with env.MADEIRA_RENPY_NATIVE = 0 in config.
++    var renPyNativeRoute: String {
++        guard isRenPyGame else { return "wine" }
++        if (config ?? "").contains("MADEIRA_RENPY_NATIVE = 0") { return "wine-optout" }
++        let fw = Bundle.main.bundleURL
++            .appendingPathComponent("Frameworks/RenPyEngine.framework")
++        return FileManager.default.fileExists(atPath: fw.path) ? "native" : "wine-no-engine"
++    }
++    /// fix32: engine identification for native-runner routing.
++    /// Detection only: every kind still launches exactly as before
++    /// (Wine, or the MV/MZ web runner) until its native framework
++    /// is bundled. See docs/native-engines.md for the roadmap.
++    var engineKind: String {
++        if isRenPyGame { return "renpy" }
++        if isUnityGame { return "unity" }
++        guard let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return "unknown" }
++        let fm = FileManager.default
++        for folder in [url.deletingLastPathComponent(),
++                       url.deletingLastPathComponent().deletingLastPathComponent()] {
++            let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
++            let lower = names.map { $0.lowercased() }
++            if lower.contains(where: { $0.hasSuffix(".xp3") }) { return "kirikiri" }
++            if lower.contains("package.json"), lower.contains("www") { return "nwjs" }
++            let data = (try? fm.contentsOfDirectory(
++                atPath: folder.appendingPathComponent("Data").path)) ?? []
++            let dl = data.map { $0.lowercased() }
++            if dl.contains(where: { $0.hasSuffix(".rvdata2") }) { return "rpg-vxace" }
++            if dl.contains(where: { $0.hasSuffix(".rvdata") }) { return "rpg-vx" }
++            if dl.contains(where: { $0.hasSuffix(".rxdata") }) { return "rpg-xp" }
++            if lower.contains(where: { $0.hasPrefix("rgss") && $0.hasSuffix(".dll") }) {
++                return "rpg-xp-vx"
++            }
++        }
++        return "unknown"
++    }
+     var effectiveUnityLockAspect: Bool { unityLockAspect ?? false }
+     var effectiveBlurFill: Bool { blurFill ?? false }
+     var effectiveFillScreen: Bool { fillScreen ?? true }
+@@ -5191,6 +5237,24 @@ struct LibraryDetail: View {
+             Text("Unity only. Resolution and window sliders change size only, ratio stays 16:9 so nothing is cropped inside the game. Bars remain. Restart to apply.").font(.caption).foregroundStyle(.secondary)
+             Toggle("Blurred background fill", isOn: Binding(get: { entry.effectiveBlurFill }, set: { entry.blurFill = $0 ? true : nil }))
+             Text("Fills any remaining bars with the game's blurred cover picture (static, cached). No cover = plain black.").font(.caption).foregroundStyle(.secondary)
++            // fix32: native-engine three display modes, default
++            // complete + undistorted. Syncs the existing fill fields
++            // so the slider below applies at once in game.
++            Picker("Native display", selection: Binding(
++                get: { entry.nativeDisplayMode ?? "complete" },
++                set: { mode in
++                    entry.nativeDisplayMode = mode == "complete" ? nil : mode
++                    switch mode {
++                    case "fill": entry.fillScreen = nil
++                    case "undistorted": entry.fillScreen = nil; entry.fillBalance = 1.0
++                    default: entry.fillScreen = false
++                    }
++                })) {
++                Text("Complete").tag("complete")
++                Text("Fill").tag("fill")
++                Text("Undistorted").tag("undistorted")
++            }
++            Text("Native engines (Ren'Py etc.): Complete = whole picture, no distortion, bars allowed (default). Fill = no bars, balance slider below. Undistorted = fill by cropping sides. Slider applies at once.").font(.caption).foregroundStyle(.secondary)
+             // fix25: fill the screen, no bars, balance stretch vs crop.
+             Toggle("Fill screen (no bars)", isOn: Binding(get: { entry.effectiveFillScreen }, set: { entry.fillScreen = $0 ? nil : false }))
+             LabeledContent(String(format: L("Fill balance %lld%%"), Int((entry.effectiveFillBalance * 100).rounded()))) {
+diff --git a/new/docs/native-engines.md b/docs/native-engines.md
+new file mode 100644
+index 0000000..001b15b
+--- /dev/null
++++ b/docs/native-engines.md
+@@ -0,0 +1,60 @@
++# Native engines in Madeira — landing plan (fix32 step 1)
++
++User approved adding native engines, as many as feasible, without
++breaking the Unity/Wine regression (Summer Clover). Estimates below
++are estimates, not measured. Nothing here is compiled or device
++tested yet.
++
++## What fix32 lands now
++
++- Engine identification (`engineKind`): renpy, unity, kirikiri
++  (.xp3), nwjs (package.json+www), rpg-vxace (.rvdata2), rpg-vx
++  (.rvdata), rpg-xp (.rxdata), rpg-xp-vx (RGSS dll).
++- Ren'Py native routing check: bundled
++  `Frameworks/RenPyEngine.framework` present + no per-game opt-out
++  (`env.MADEIRA_RENPY_NATIVE = 0`) routes native; otherwise the
++  fix31 Wine + angle2 path, unchanged. Framework absent today, so
++  launch behaviour is unchanged.
++- Native display three modes per game, default Complete:
++  Complete (whole picture, undistorted, bars allowed), Fill
++  (no bars, fill-balance slider), Undistorted (fill by crop).
++  Slider applies at once via the existing fill-balance path.
++  Wine games keep fill screen + balance as before.
++
++## Engine list by difficulty
++
++| Engine | Route | Feasibility (estimate) | Main risk / blocker |
++|---|---|---|---|
++| Ren'Py 8.3.x | Official renpy-build, one version, Python+SDL2 framework | 55-70% minimal | renpy-build needs Ubuntu; Codemagic Mac cannot build it. Engine must be prebuilt elsewhere and bundled (+80-150MB est.). SDL window vs SwiftUI/Metal focus. Exit = restart Madeira. Saves not shared with Wine. |
++| RPG XP/VX/VXAce | mkxp-z class (Ruby+SDL/OpenGL) | 35-50% | mkxp iOS support is thin; RGSS script compatibility, encrypted archives, fonts. Same prebuilt-framework problem. |
++| Kirikiri (KAG) | krkrz / Kirikiroid class | 20-35% | No maintained iOS port found; xp3 + TJS2 runtime is a large port. Blocked on finding a buildable iOS codebase. |
++| NW.js | WKWebView for MV/MZ-style HTML5 only | 10-20% as NW.js | Real NW.js needs Node/Chromium, not embeddable on iOS. Games that are plain HTML5 already go through the MV/MZ web runner; Node-API games will not. |
++| RPG MV/MZ | Already landed (fix22 WKWebView) | done, device tested | Node plugins, video. |
++
++Licences: Ren'Py MIT/LGPL parts; build with official renpy-build.
++RenPlay (GPL-3.0) and Shiori (MPL-2.0) are ideas only, no code
++copied, to avoid GPL infecting Madeira.
++
++## Next steps
++
++1. Prebuild RenPyEngine.framework 8.3.x on Ubuntu (renpy-build
++   --platform ios), bundle via Codemagic artifact step, sign with
++   the app. Needs a Linux build host or a downloaded official
++   renios prototype library set; neither is in Codemagic today.
++2. Native launch: SDL window takeover, touch/mouse/space/enter/
++   esc, saves in the game's own saves folder (warn: not shared
++   with Wine saves), exit restarts Madeira.
++3. Fallback: any native failure returns to Wine angle2, logged
++   `[renpy] route=...`.
++4. Only then mkxp evaluation for XP/VX/VXAce.
++
++## Acceptance
++
++- Goddesses' Whim cold start to title clearly faster than Wine
++  (target <15s, estimate, measure on device).
++- Complete/Fill/Undistorted all usable, slider instant, default
++  Complete undistorted.
++- Touch, mouse, space advance, save/load, exit (restart OK).
++- Summer Clover (Unity/Wine) and RPG MV/MZ regression intact;
++  misidentified games fall back, no crash.
++- IPA size delta and heat recorded, no promises.
