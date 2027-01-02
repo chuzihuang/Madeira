@@ -1,0 +1,35 @@
+diff --git a/app/Madeira/WineProcessBridge.m b/app/Madeira/WineProcessBridge.m
+index 968071f..889241a 100644
+--- a/app/Madeira/WineProcessBridge.m
++++ b/app/Madeira/WineProcessBridge.m
+@@ -1918,6 +1918,22 @@ static void *wine_process_thread(void *arg) {
+                     setenv("DXMT_IOS_CACHE_DIR", "1", 0);
+                     fprintf(stderr, "[madeira-env] DXMT_IOS_CACHE_DIR=1 (default: shader caches under Library/Caches)\n");
+                 }
++                /* fix29: Wine's locale defaults to en_US.UTF-8, whatever the
++                 * app UI language is. With the Chinese UI (fix27) Wine
++                 * inherited zh-Hans, looked for the c_936.nls codepage it
++                 * does not ship, and SummerClover died in
++                 * arm64ec_process_init (_invalid_parameter, 0xC0000417)
++                 * after 0.8 s; the same game starts with
++                 * env.LC_ALL = en_US.UTF-8 in its own config (user-tested).
++                 * This runs after madeira.cfg's and the game's env lines
++                 * above, so an explicit env.LC_ALL in either still wins;
++                 * the UI keeps its own language. Unset when the session
++                 * ends (below), so one game's LC_ALL never leaks into the
++                 * next launch. */
++                if (!getenv("LC_ALL") || !*getenv("LC_ALL")) {
++                    setenv("LC_ALL", "en_US.UTF-8", 1);
++                    fprintf(stderr, "[madeira-env] LC_ALL=en_US.UTF-8 (default: Wine locale, UI language unchanged)\n");
++                }
+             }
+         }
+ 
+@@ -2640,6 +2656,7 @@ static void *wine_process_thread(void *arg) {
+         /* madeira-bcd: the server's per-launch switches end with the session */
+         unsetenv("MADEIRA_SRV_ECO_FOLLOW"); unsetenv("MADEIRA_SRV_DIRECT");
+         unsetenv("MADEIRA_SRV_IDLE_US"); unsetenv("MADEIRA_SRV_LOG_ALL");
++        unsetenv("LC_ALL");   /* fix29: re-read from config / defaulted each launch */
+         g_madeira_srv_eco_follow = 0; g_madeira_srv_direct = 0;
+         g_madeira_srv_idle_us = 0; g_madeira_srv_log_all = 0;
+ 
