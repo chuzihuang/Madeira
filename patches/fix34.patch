@@ -1,0 +1,259 @@
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -237,10 +237,15 @@
+     /// fix25 fill balance 0...1 (nil = 0.5): 0 = stretch only
+     /// (complete, distorted), 1 = crop only (undistorted, edges cut).
+     var fillBalance: Double?
+-    /// fix32 native-engine display mode: "complete" (default,
+-    /// complete + undistorted, bars allowed), "fill" (fill screen,
+-    /// balance slider), "undistorted" (fill by crop only).
+-    /// Wine games keep fillScreen/fillBalance as before.
++    /// fix32/fix34 native-engine display mode, per game:
++    /// "complete" (default, whole picture + undistorted, bars
++    /// allowed), "equalFill" (fill screen by cropping, undistorted,
++    /// edges cut), "stretchFill" (fill screen by stretching,
++    /// complete, distorted; balance slider splits stretch/crop).
++    /// fix32 saved "fill"/"undistorted" migrate in
++    /// effectiveNativeDisplayMode. Wine games keep
++    /// fillScreen/fillBalance; the mode syncs those fields so the
++    /// existing surface geometry applies it at once.
+     var nativeDisplayMode: String?
+     /// fix25 heat diagnostics logging every 5 s (nil = off).
+     var heatDiagnostics: Bool?
+@@ -546,26 +551,68 @@
+               let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return nil }
+         return FileManager.default.fileExists(atPath: url.path) ? nil : url.lastPathComponent
+     }
+-    /// fix32: native Ren'Py routing (step 1). The engine itself is a
+-    /// prebuilt RenPyEngine.framework (Ren'Py 8.3.x, Python+SDL2,
+-    /// built with official renpy-build on Ubuntu; Codemagic's Mac
+-    /// cannot build it). Until that framework is bundled this always
+-    /// reports unavailable and Ren'Py games keep the fix31 Wine +
+-    /// angle2 path, so this step changes no launch behaviour.
+-    /// Opt out per game with env.MADEIRA_RENPY_NATIVE = 0 in config.
+-    var renPyNativeRoute: String {
+-        guard isRenPyGame else { return "wine" }
+-        if (config ?? "").contains("MADEIRA_RENPY_NATIVE = 0") { return "wine-optout" }
++    /// fix34: TyranoScript / HTML5 detection. A Tyrano web build is
++    /// index.html beside a tyrano/ folder (tyrano/tyrano.js) and
++    /// usually data/scenario/*.ks; some packs nest it under www/.
++    /// Electron packs (resources/app.asar, no loose index.html) are
++    /// NOT matched: the web runner cannot serve inside an asar, so
++    /// those keep the Wine path instead of a black web view.
++    var isTyranoGame: Bool {
++        guard let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return false }
++        let fm = FileManager.default
++        for folder in [url.deletingLastPathComponent(),
++                       url.deletingLastPathComponent().deletingLastPathComponent()] {
++            for root in [folder, folder.appendingPathComponent("www")] {
++                func exists(_ rel: String) -> Bool {
++                    fm.fileExists(atPath: root.appendingPathComponent(rel).path)
++                }
++                if exists("index.html"),
++                   exists("tyrano/tyrano.js") || exists("tyrano") {
++                    return true
++                }
++            }
++        }
++        return false
++    }
++    /// fix32/fix34: native-engine routing skeleton (Ren'Py + mkxp).
++    /// The engines are prebuilt frameworks (RenPyEngine.framework
++    /// from the official Ren'Py 8.3.7 renios archive;
++    /// MkxpEngine.framework from mkxp-z v46 + ANGLE, fetched by the
++    /// ipad-engines workflow). Until a framework is bundled AND its
++    /// host (SDL window, input, saves, exit) is wired, the route
++    /// reports "wine-no-engine" / "wine-host-pending" and the game
++    /// keeps its current path (Ren'Py: fix31 Wine + angle2;
++    /// XP/VX/VX Ace: the existing legacy notice), so this skeleton
++    /// changes no launch behaviour and can never strand a game.
++    /// Opt out per game with env.MADEIRA_RENPY_NATIVE = 0 or
++    /// env.MADEIRA_MKXP_NATIVE = 0 in the game's config.
++    /// KiriKiri is deliberately not routed (user dropped it).
++    var nativeRoute: String {
++        let kind = engineKind
++        let framework: String
++        switch kind {
++        case "renpy":
++            if (config ?? "").contains("MADEIRA_RENPY_NATIVE = 0") { return "wine-optout" }
++            framework = "RenPyEngine.framework"
++        case "rpg-xp", "rpg-vx", "rpg-vxace", "rpg-xp-vx":
++            if (config ?? "").contains("MADEIRA_MKXP_NATIVE = 0") { return "wine-optout" }
++            framework = "MkxpEngine.framework"
++        default:
++            return "wine"
++        }
+         let fw = Bundle.main.bundleURL
+-            .appendingPathComponent("Frameworks/RenPyEngine.framework")
+-        return FileManager.default.fileExists(atPath: fw.path) ? "native" : "wine-no-engine"
++            .appendingPathComponent("Frameworks/\(framework)")
++        return FileManager.default.fileExists(atPath: fw.path)
++            ? "wine-host-pending" : "wine-no-engine"
+     }
++    var renPyNativeRoute: String { nativeRoute }
+     /// fix32: engine identification for native-runner routing.
+     /// Detection only: every kind still launches exactly as before
+     /// (Wine, or the MV/MZ web runner) until its native framework
+     /// is bundled. See docs/native-engines.md for the roadmap.
+     var engineKind: String {
+         if isRenPyGame { return "renpy" }
++        if isTyranoGame { return "tyrano" }
+         if isUnityGame { return "unity" }
+         guard let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return "unknown" }
+         let fm = FileManager.default
+@@ -573,7 +620,8 @@
+                        url.deletingLastPathComponent().deletingLastPathComponent()] {
+             let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+             let lower = names.map { $0.lowercased() }
+-            if lower.contains(where: { $0.hasSuffix(".xp3") }) { return "kirikiri" }
++            // .xp3 (KiriKiri) is not routed: user dropped it.
++            if lower.contains(where: { $0.hasSuffix(".xp3") }) { return "xp3-unsupported" }
+             if lower.contains("package.json"), lower.contains("www") { return "nwjs" }
+             let data = (try? fm.contentsOfDirectory(
+                 atPath: folder.appendingPathComponent("Data").path)) ?? []
+@@ -591,6 +639,34 @@
+     var effectiveBlurFill: Bool { blurFill ?? false }
+     var effectiveFillScreen: Bool { fillScreen ?? true }
+     var effectiveFillBalance: Double { min(max(fillBalance ?? 0.5, 0), 1) }
++    /// fix34 three display modes (complete / equalFill /
++    /// stretchFill), migrating fix32's saved tags. Only native/web
++    /// engines use it; nil saved = complete (whole picture, bars).
++    var effectiveNativeDisplayMode: String {
++        switch nativeDisplayMode {
++        case "equalFill", "undistorted": return "equalFill"
++        case "stretchFill", "fill": return "stretchFill"
++        default: return "complete"
++        }
++    }
++    /// Fill fields a native/web session starts with for the mode:
++    /// complete = letterbox; equalFill = fill, crop only (balance
++    /// 1); stretchFill = fill with the saved balance (default
++    /// stretch only, balance 0, when none was chosen).
++    var nativeSessionFill: (screen: Bool, balance: Double) {
++        switch effectiveNativeDisplayMode {
++        case "equalFill": return (true, 1.0)
++        case "stretchFill": return (true, fillBalance ?? 0)
++        default: return (false, effectiveFillBalance)
++        }
++    }
++    /// Mode to save back from a session's fill fields, so switching
++    /// in game sticks to this game. A mid balance stays stretchFill
++    /// (the slider split), it does not silently become complete.
++    static func nativeDisplayMode(fillScreen: Bool, fillBalance: Double) -> String? {
++        if !fillScreen { return nil }
++        return fillBalance >= 0.99 ? "equalFill" : "stretchFill"
++    }
+     var effectiveHeatDiagnostics: Bool { heatDiagnostics ?? false }
+     var effectiveOriginalScaling: Bool { originalScaling ?? originalDisplayPath ?? false }
+     var effectiveOriginalLaunchArgs: Bool { originalLaunchArgs ?? originalDisplayPath ?? false }
+@@ -1295,18 +1371,14 @@
+         blurFill = entry.effectiveBlurFill
+         fillScreen = entry.effectiveFillScreen
+         fillBalance = entry.effectiveFillBalance
+-        // fix31: a Ren'Py window does not follow the guest resolution
+-        // (SDL window, not a DXMT presenting window), so changing the
+-        // resolution alone never enlarges it. The fill-balance stretch
+-        // of the whole guest surface is what enlarges it. Default it on
+-        // for Ren'Py only when the user has not chosen fill for this
+-        // game (GPT review: never override a saved off), defaulting to
+-        // full fill when no balance was chosen. Slider adjusts live.
+-        if entry.isRenPyGame {
+-            if entry.fillScreen == nil { fillScreen = true }
+-            if entry.fillBalance == nil { fillBalance = 1.0 }
+-            LogStore.shared.log("[renpy] auto angle2 + fill balance \(fillBalance)")
++        // fix34: a chosen native display mode (complete / equalFill
++        // / stretchFill) drives the web surface (MV/MZ/Tyrano);
++        // unchosen keeps the pre-fix34 fill defaults exactly.
++        if entry.nativeDisplayMode != nil {
++            let fill = entry.nativeSessionFill
++            fillScreen = fill.screen; fillBalance = fill.balance
+         }
++        LogStore.shared.log("[native] engine=\(entry.engineKind) route=web display=\(entry.effectiveNativeDisplayMode)")
+         heatDiagnostics = entry.effectiveHeatDiagnostics
+         originalScaling = entry.effectiveOriginalScaling
+         originalLaunchArgs = entry.effectiveOriginalLaunchArgs
+@@ -1327,6 +1399,8 @@
+             entry.blurFill = blurFill ? true : nil
+             entry.fillScreen = fillScreen ? nil : false
+             entry.fillBalance = abs(fillBalance - 0.5) > 0.005 ? (fillBalance * 100).rounded() / 100 : nil
++            entry.nativeDisplayMode = LibraryEntry.nativeDisplayMode(
++                fillScreen: fillScreen, fillBalance: fillBalance)
+             entry.heatDiagnostics = heatDiagnostics ? true : nil
+             entry.originalScaling = originalScaling ? true : nil
+             entry.originalLaunchArgs = originalLaunchArgs ? true : nil
+@@ -2195,6 +2269,16 @@
+             if entry.fillBalance == nil { fillBalance = 1.0 }
+             LogStore.shared.log("[renpy] auto angle2 + fill balance \(fillBalance)")
+         }
++        // fix34: native skeleton route + chosen three-mode display.
++        // Framework absent or host pending = Wine fallback, logged
++        // so a device log proves which path a game took.
++        if entry.nativeDisplayMode != nil,
++           ["renpy", "tyrano", "rpg-xp", "rpg-vx", "rpg-vxace", "rpg-xp-vx"]
++               .contains(entry.engineKind) {
++            let fill = entry.nativeSessionFill
++            fillScreen = fill.screen; fillBalance = fill.balance
++        }
++        LogStore.shared.log("[native] engine=\(entry.engineKind) route=\(entry.nativeRoute) display=\(entry.effectiveNativeDisplayMode)")
+         heatDiagnostics = entry.effectiveHeatDiagnostics
+         originalScaling = entry.effectiveOriginalScaling
+         originalLaunchArgs = entry.effectiveOriginalLaunchArgs
+@@ -2522,6 +2606,10 @@
+                 entry.blurFill = blurFill ? true : nil
+                 entry.fillScreen = fillScreen ? nil : false
+                 entry.fillBalance = abs(fillBalance - 0.5) > 0.005 ? (fillBalance * 100).rounded() / 100 : nil
++                if entry.nativeDisplayMode != nil {
++                    entry.nativeDisplayMode = LibraryEntry.nativeDisplayMode(
++                        fillScreen: fillScreen, fillBalance: fillBalance)
++                }
+                 entry.heatDiagnostics = heatDiagnostics ? true : nil
+                 entry.originalScaling = originalScaling ? true : nil
+             entry.originalLaunchArgs = originalLaunchArgs ? true : nil
+@@ -5275,20 +5363,20 @@
+             // complete + undistorted. Syncs the existing fill fields
+             // so the slider below applies at once in game.
+             Picker("Native display", selection: Binding(
+-                get: { entry.nativeDisplayMode ?? "complete" },
++                get: { entry.effectiveNativeDisplayMode },
+                 set: { mode in
+                     entry.nativeDisplayMode = mode == "complete" ? nil : mode
+                     switch mode {
+-                    case "fill": entry.fillScreen = nil
+-                    case "undistorted": entry.fillScreen = nil; entry.fillBalance = 1.0
++                    case "equalFill": entry.fillScreen = nil; entry.fillBalance = 1.0
++                    case "stretchFill": entry.fillScreen = nil; entry.fillBalance = 0
+                     default: entry.fillScreen = false
+                     }
+                 })) {
+                 Text("Complete").tag("complete")
+-                Text("Fill").tag("fill")
+-                Text("Undistorted").tag("undistorted")
++                Text("Equal fill").tag("equalFill")
++                Text("Stretch fill").tag("stretchFill")
+             }
+-            Text("Native engines (Ren'Py etc.): Complete = whole picture, no distortion, bars allowed (default). Fill = no bars, balance slider below. Undistorted = fill by cropping sides. Slider applies at once.").font(.caption).foregroundStyle(.secondary)
++            Text("Native/web engines (Ren'Py, RPG, Tyrano): Complete = whole picture, no distortion, bars allowed (default). Equal fill = no bars, no distortion, edges cropped. Stretch fill = no bars, whole picture, distorted (balance slider below splits stretch/crop). Saved per game, applies at once.").font(.caption).foregroundStyle(.secondary)
+             // fix25: fill the screen, no bars, balance stretch vs crop.
+             Toggle("Fill screen (no bars)", isOn: Binding(get: { entry.effectiveFillScreen }, set: { entry.fillScreen = $0 ? nil : false }))
+             LabeledContent(String(format: L("Fill balance %lld%%"), Int((entry.effectiveFillBalance * 100).rounded()))) {
+diff --git a/app/Madeira/RPGWebRunner.swift b/app/Madeira/RPGWebRunner.swift
+--- a/app/Madeira/RPGWebRunner.swift
++++ b/app/Madeira/RPGWebRunner.swift
+@@ -54,4 +54,17 @@ enum RPGWebDetect {
+         if exists("index.html"), exists("js/rmmz_core.js") || exists("js/rpg_core.js") {
+             return .mvMz(index: folder.appendingPathComponent("index.html"), root: folder)
+         }
++        // fix34: TyranoScript / HTML5. Loose web build only:
++        // index.html + tyrano/ (tyrano/tyrano.js), at the root or
++        // under www/. Same WKWebView runner, per-game origin and
++        // save dump as MV/MZ. Electron asar packs have no loose
++        // index.html and are not matched (they keep Wine).
++        for root in [folder, folder.appendingPathComponent("www")] {
++            let tyrano = root.appendingPathComponent("tyrano/tyrano.js").path
++            let index = root.appendingPathComponent("index.html")
++            if fm.fileExists(atPath: index.path),
++               fm.fileExists(atPath: tyrano) {
++                return .mvMz(index: index, root: root)
++            }
++        }
+         // XP/VX/VX Ace: RGSS runtime or packed data. Not web, not Wine
