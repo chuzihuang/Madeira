@@ -1,0 +1,135 @@
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index f00230d..0b307e4 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -426,6 +426,12 @@ struct LibraryEntry: Codable, Identifiable {
+         var lines: [String] = []
+         if let metalFXUpscale { lines.append("metalfx-upscale = \(metalFXUpscale)") }
+         if largeReservations == true { lines.append("oversize-reserve = 1") }
++        // fix31: Ren'Py under Wine shows a white window with the default
++        // renderer (Goddesses' Whim v0.4.7, E3); angle2 fixes it. Auto-set
++        // unless the game's own config already chooses a renderer.
++        if isRenPyGame, !(config ?? "").contains("RENPY_RENDERER") {
++            lines.append("env.RENPY_RENDERER = angle2")
++        }
+         if let config, !config.isEmpty { lines.append(config) }
+         return lines.isEmpty ? nil : lines.joined(separator: "\n")
+     }
+@@ -513,6 +519,28 @@ struct LibraryEntry: Codable, Identifiable {
+         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+         return names.contains("UnityPlayer.dll") || names.contains { $0.hasSuffix("_Data") }
+     }
++    /// fix31: Ren'Py detection: game/ + renpy/ folders beside the exe
++    /// (or one level up), or its librenpython DLL.
++    var isRenPyGame: Bool {
++        guard let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return false }
++        let fm = FileManager.default
++        for folder in [url.deletingLastPathComponent(),
++                       url.deletingLastPathComponent().deletingLastPathComponent()] {
++            let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
++            let lower = Set(names.map { $0.lowercased() })
++            if lower.contains("game"), lower.contains("renpy") { return true }
++            if lower.contains(where: { $0.hasPrefix("librenpython") }) { return true }
++        }
++        return false
++    }
++    /// fix31: the exe this entry launches is missing on disk (incomplete
++    /// download/unzip/transfer). Desktop and store entries start elsewhere.
++    var missingExeName: String? {
++        guard desktop != true, steamAppID == nil, gogProductID == nil,
++              itchGameID == nil, epicAppName == nil, eaOfferID == nil,
++              let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return nil }
++        return FileManager.default.fileExists(atPath: url.path) ? nil : url.lastPathComponent
++    }
+     var effectiveUnityLockAspect: Bool { unityLockAspect ?? false }
+     var effectiveBlurFill: Bool { blurFill ?? false }
+     var effectiveFillScreen: Bool { fillScreen ?? true }
+@@ -1213,6 +1241,17 @@ final class LibraryModel: ObservableObject {
+         blurFill = entry.effectiveBlurFill
+         fillScreen = entry.effectiveFillScreen
+         fillBalance = entry.effectiveFillBalance
++        // fix31: a Ren'Py window does not follow the guest resolution
++        // (SDL window, not a DXMT presenting window), so changing the
++        // resolution alone never enlarges it. The fill-balance stretch
++        // of the whole guest surface is what enlarges it: force it on
++        // for Ren'Py, defaulting to full fill when the user has not
++        // chosen a balance for this game. Slider still adjusts live.
++        if entry.isRenPyGame {
++            fillScreen = true
++            if entry.fillBalance == nil { fillBalance = 1.0 }
++            LogStore.shared.log("[renpy] auto angle2 + fill balance \(fillBalance)")
++        }
+         heatDiagnostics = entry.effectiveHeatDiagnostics
+         originalScaling = entry.effectiveOriginalScaling
+         originalLaunchArgs = entry.effectiveOriginalLaunchArgs
+@@ -1418,6 +1457,11 @@ final class LibraryModel: ObservableObject {
+         var status: UInt32 = 0
+         guard wine_crash_exit_status(&status) != 0 else { return nil }
+         LogStore.shared.log("[exit-report] status=0x\(String(status, radix: 16))")
++        // fix31: 0xC0000135 = a DLL/exe the game needs is not there
++        // (incomplete files); say so plainly instead of the raw code.
++        if status == 0xC0000135 {
++            return L("游戏文件不全，少了启动需要的文件。重新下载或重新解压完整后再导入。")
++        }
+         let kind = status == 0xC0000005 ? " (memory access violation)" : status == 0xC0000017 ? " (out of memory)" : ""
+         return "The game stopped with Windows error 0x\(String(status, radix: 16, uppercase: true))\(kind). Export the diagnostic log to report it."
+     }
+@@ -2010,8 +2054,25 @@ final class LibraryModel: ObservableObject {
+     /// are still there and init_registry aborts on "\Registry". Madeira asks for
+     /// a restart instead. MADEIRA_ONE_SESSION_PER_RUN=0 lets the launch go ahead.
+     static var sessionsThisRun = 0
+-    static let restartMessage = L("Restart Madeira to start another game: swipe Madeira away in the app switcher, then open it again.")
+-    @Published var restartNotice: String? { didSet { if restartNotice != nil { preparing = nil } } }
++    static let restartMessage = L("要玩下一款，先关掉 Madeira 再打开。点下面按钮就能关。")
++    /// fix31: the restart dialog shows once per app run. A second Wine
++    /// session still cannot start in this process (registry abort above),
++    /// but tapping Play again must not pop the same dialog every time;
++    /// the library stays usable and the log records the held launch.
++    private var restartNoticeShown = false
++    @Published var restartNotice: String? {
++        didSet {
++            if restartNotice != nil {
++                preparing = nil
++                if restartNotice == Self.restartMessage {
++                    if restartNoticeShown {
++                        LogStore.shared.log("[session-once] restart dialog already shown this run; not popping again")
++                        restartNotice = nil
++                    } else { restartNoticeShown = true }
++                }
++            }
++        }
++    }
+     /// CS_DEBUGGED is set but no debugger is attached (JIT was enabled outside
+     /// Madeira): the text of the alert that offers Madeira's own Enable JIT.
+     @Published var jitNotice: String? { didSet { if jitNotice != nil { preparing = nil } } }
+@@ -2079,6 +2140,17 @@ final class LibraryModel: ObservableObject {
+         blurFill = entry.effectiveBlurFill
+         fillScreen = entry.effectiveFillScreen
+         fillBalance = entry.effectiveFillBalance
++        // fix31: a Ren'Py window does not follow the guest resolution
++        // (SDL window, not a DXMT presenting window), so changing the
++        // resolution alone never enlarges it. The fill-balance stretch
++        // of the whole guest surface is what enlarges it: force it on
++        // for Ren'Py, defaulting to full fill when the user has not
++        // chosen a balance for this game. Slider still adjusts live.
++        if entry.isRenPyGame {
++            fillScreen = true
++            if entry.fillBalance == nil { fillBalance = 1.0 }
++            LogStore.shared.log("[renpy] auto angle2 + fill balance \(fillBalance)")
++        }
+         heatDiagnostics = entry.effectiveHeatDiagnostics
+         originalScaling = entry.effectiveOriginalScaling
+         originalLaunchArgs = entry.effectiveOriginalLaunchArgs
+@@ -4830,6 +4902,12 @@ struct LibraryDetail: View {
+     }
+     private func start() {
+         guard !leaving else { return }
++        // fix31: file check before launch; a missing exe used to start
++        // Wine and die with English 0xC0000135.
++        if let missing = entry.missingExeName {
++            error = L("游戏文件不全：找不到 \(missing)。重新下载或重新解压完整后再导入。")
++            return
++        }
+         // A Steam game starts through Madeira Dock (ContentView.launchLibraryEntry)
+         // once its files are complete and Dock can sign in; "The game" once its
+         // program is chosen (no client or sign-in involved).
