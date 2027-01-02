@@ -1,0 +1,867 @@
+diff --git a/app/Madeira/ContentView.swift b/app/Madeira/ContentView.swift
+index 7f5ebd0..6616bef 100644
+--- a/app/Madeira/ContentView.swift
++++ b/app/Madeira/ContentView.swift
+@@ -1425,8 +1425,11 @@ extension MetalBackedView: UIKeyInput {
+             if (ch == "`" || ch == "~"), KeyRemap.mapTildeToEsc {
+                 // fix26: never deliver Esc behind the menu or in the library
+                 // (the UIKeyCommand path already guards this); do not claim.
+-                guard LibraryModel.shared.current != nil, !LibraryModel.shared.menu else { continue }
+-                if !HardwareInput.shared.claimTapCycle(vk: 0x1B, why: "insertText-tilde") { continue }
++                // fix27: name the character and the claim fate; posting unchanged.
++                let inGame = LibraryModel.shared.current != nil && !LibraryModel.shared.menu
++                let claimed = inGame && HardwareInput.shared.claimTapCycle(vk: 0x1B, why: "insertText-tilde")
++                fputs("[key-diag] insertText char=\(ch) vk=0x1b mapped=0x1b inGame=\(inGame) claimed=\(claimed) mapTildeToEsc=true\n", stderr)
++                guard claimed else { continue }
+                 winios_post_key(0x1B, 1); winios_post_key(0x1B, 0); continue
+             }
+             guard let (rawVK, shift) = MetalBackedView.vkForChar(ch) else { continue }
+@@ -1440,8 +1443,10 @@ extension MetalBackedView: UIKeyInput {
+                 ? (LibraryModel.shared.current == nil || LibraryModel.shared.menu
+                     || !HardwareInput.shared.claimTapCycle(vk: vk, why: "insertText"))
+                 : HardwareInput.shared.shouldSuppressText(vk: vk)
+-            if vk == 0x20 || vk == 0x0D {
+-                fputs("[key-diag] insertText vk=0x\(String(vk, radix: 16)) suppressed=\(suppressed)\n", stderr)
++            // fix27: also Esc targets (B->Esc on the text channel) and
++            // the top-left characters when the Esc mapping is off.
++            if vk == 0x20 || vk == 0x0D || vk == 0x1B || ch == "`" || ch == "~" {
++                fputs("[key-diag] insertText char=\(ch) rawVK=0x\(String(rawVK, radix: 16)) vk=0x\(String(vk, radix: 16)) suppressed=\(suppressed) mapTildeToEsc=\(KeyRemap.mapTildeToEsc)\n", stderr)
+             }
+             if suppressed { continue }
+             if shift { winios_post_key(0x10, 1) }   // VK_SHIFT down
+diff --git a/app/Madeira/HardwareInput.swift b/app/Madeira/HardwareInput.swift
+index 94c6ab6..7da0770 100644
+--- a/app/Madeira/HardwareInput.swift
++++ b/app/Madeira/HardwareInput.swift
+@@ -1352,9 +1352,19 @@ final class HardwareInput: ObservableObject {
+         guard var vk = HardwareKeyMap.vk(forHIDUsage: code.rawValue) else {
+             // An unmapped key is a key the program did not receive; the usage
+             // number names it exactly.
+-            if pressed { log("unmapped HID usage 0x\(String(code.rawValue, radix: 16))") }
++            // fix27: raw HID + focus, so a top-left key arriving as an
++            // unmapped usage is visible in the log instead of silent.
++            log("key-diag raw hid=0x\(String(code.rawValue, radix: 16)) vk=none pressed=\(pressed) focused=\(keyboardFocused) mapTildeToEsc=\(KeyRemap.mapTildeToEsc)")
+             return
+         }
++        // fix27: raw key before mapping, for the Esc candidates only
++        // (top-left 0x35/0x32, real Esc 0x29) and any key remapped TO
++        // Esc (e.g. B->Esc, whose source vk alone missed the old log).
++        // Logging only; delivery below is unchanged, Space included.
++        if code.rawValue == 0x35 || code.rawValue == 0x32 || code.rawValue == 0x29
++            || KeyRemap.apply(letterVK: vk) == 0x1B {
++            log("key-diag raw hid=0x\(String(code.rawValue, radix: 16)) vk=0x\(String(vk, radix: 16)) mapped=0x\(String(KeyRemap.apply(letterVK: vk), radix: 16)) pressed=\(pressed) focused=\(keyboardFocused) mapTildeToEsc=\(KeyRemap.mapTildeToEsc) remaps=\(KeyRemap.remaps)")
++        }
+         refreshFocus("key")
+         // fix26 tap-cycle arbitration by MAPPED target: B->Return and
+         // physical Return are one cycle (source kept separately). If a
+@@ -1485,7 +1495,10 @@ final class HardwareInput: ObservableObject {
+         syncKeys()
+         // fix25/26 keyboard diagnostic: space/return/esc fate on the
+         // raw path (posted = in the down set syncKeys just sent).
+-        if vk == 0x20 || vk == 0x0D || vk == 0x1B {
++        // fix27: also when the TARGET is Esc (B->Esc) or the physical
++        // key is the top-left one, whatever vk it became.
++        if vk == 0x20 || vk == 0x0D || vk == 0x1B || mappedVK == 0x1B
++            || code.rawValue == 0x35 || code.rawValue == 0x32 {
+             log("key-diag vk=0x\(String(vk, radix: 16)) mapped=0x\(String(mappedVK, radix: 16)) hid=0x\(String(code.rawValue, radix: 16)) pressed=\(pressed) focused=\(keyboardFocused) posted=\(keysPosted.down.contains(mappedVK)) window=\(MetalBackedView.keyboardTarget?.window != nil)")
+         }
+         startTicker()
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 182142c..b95e018 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -176,6 +176,14 @@ enum FrontendChoice {
+ struct LibraryEntry: Codable, Identifiable {
+     var id = UUID()
+     var title: String
++    /// fix27 user-chosen display name (nil/blank = title). Display only:
++    /// id, title, relativePath, prefix and saves never change, so a
++    /// rename cannot lose a save or break Steam matching.
++    var customDisplayName: String?
++    var displayName: String {
++        let name = customDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
++        return (name?.isEmpty == false) ? name! : title
++    }
+     /// The executable, relative to drive_c ("Games/Foo/foo.exe").
+     var relativePath: String
+     /// 32 or 64 from the PE header, 0 when unknown.
+@@ -1359,6 +1367,32 @@ final class LibraryModel: ObservableObject {
+     var blocksGameplayTouch: Bool { preparing != nil || (current != nil && (menu || launching)) }
+     private var timer: Timer?
+     private var sawProcess = false
++    /// fix27 exit diagnostics (GPT review): read-only state for the
++    /// Session menu panel + [exit-diag] log lines, so a failed exit
++    /// shows which link broke (game / wineserver / poll / finish)
++    /// instead of guessing. Never drives the exit itself.
++    private(set) var exitPollCount = 0
++    private(set) var exitFinishCalled = false
++    private(set) var exitFinishSucceeded = false
++    private(set) var exitFinishRefused = "-"
++    private var exitDiagLastTuple = ""
++    /// Last process state sampled by poll() (GPT review): the panel,
++    /// the [exit-diag] log and finish()'s diagnostic line all read
++    /// this one snapshot, never the processes again, so a game dying
++    /// between two reads cannot show gameAlive=0 beside a stale
++    /// finishRefused=gameAlive. finish()'s own guard still reads the
++    /// processes fresh for the decision and refreshes the snapshot
++    /// from that single read.
++    private var exitDiagGameAlive = false
++    private var exitDiagServerAlive = false
++    /// One-line diagnostic state from the last poll snapshot; the
++    /// menu re-reads it every second.
++    func exitDiagText() -> String {
++        return "gameAlive=\(exitDiagGameAlive ? 1 : 0) serverAlive=\(exitDiagServerAlive ? 1 : 0) sawProcess=\(sawProcess ? 1 : 0) "
++            + "launchTaskFinished=\(launchTaskFinished ? 1 : 0) launchFailurePending=\(launchFailurePending ? 1 : 0) exitPhase=\(exitPhase) "
++            + "pollCount=\(exitPollCount) finishCalled=\(exitFinishCalled ? 1 : 0) "
++            + "finishSucceeded=\(exitFinishSucceeded ? 1 : 0) finishRefused=\(exitFinishRefused)"
++    }
+     /// The real launch task (ContentView.runWineFullSequence's async
+     /// sequence) has finished or was cancelled before starting. Set ONLY
+     /// by launchTaskDidFinish() from that task's own completion: showing
+@@ -2092,6 +2126,8 @@ final class LibraryModel: ObservableObject {
+         launchDismissLogged = false
+         DockStartScreen.shared.begin(dock, at: launchStarted)
+         sawProcess = false; launchTaskFinished = false; launchFailurePending = false; exitPhase = "running"; exitWaitLogged = false
++        exitPollCount = 0; exitFinishCalled = false; exitFinishSucceeded = false; exitFinishRefused = "-"; exitDiagLastTuple = ""
++        exitDiagGameAlive = false; exitDiagServerAlive = false
+         timer?.invalidate()
+         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
+     }
+@@ -2126,8 +2162,32 @@ final class LibraryModel: ObservableObject {
+         // confirmed gone; while either lives we stay in the session.
+         let gameAlive = wine_process_is_running() != 0
+         let serverAlive = wineserver_is_running() != 0
++        // fix27 diagnostics only: count polls, name why finish() has
++        // not run, log on state change. The decision below is fix26's.
++        exitPollCount += 1
++        exitDiagGameAlive = gameAlive; exitDiagServerAlive = serverAlive
++        // GPT review: update sawProcess before the diagnostic snapshot
++        // below, so the first poll that sees the game cannot log
++        // gameAlive=1 beside sawProcess=0.
++        if gameAlive { sawProcess = true }
++        if current != nil {
++            // noProcessSeen+noExitRequest (GPT review): both processes
++            // gone, launch task done, yet no process was ever seen and
++            // no close/failure request is pending, so nothing has
++            // asked finish() to run; name it instead of "-". Diagnostic
++            // only: the exit guard below is not loosened.
++            exitFinishRefused = gameAlive ? "gameAlive"
++                : serverAlive ? "serverAlive"
++                : !sawProcess && !launchTaskFinished ? "notSawProcess+launchTaskRunning"
++                : !sawProcess && !launchFailurePending && exitPhase == "running" ? "noProcessSeen+noExitRequest"
++                : "-"
++            let tuple = "\(gameAlive ? 1 : 0)/\(serverAlive ? 1 : 0)/\(sawProcess ? 1 : 0)/\(launchTaskFinished ? 1 : 0)/\(launchFailurePending ? 1 : 0)/\(exitPhase)/\(exitFinishCalled ? 1 : 0)/\(exitFinishSucceeded ? 1 : 0)/\(exitFinishRefused)"
++            if tuple != exitDiagLastTuple {
++                exitDiagLastTuple = tuple
++                fputs("[exit-diag] \(exitDiagText())\n", stderr)
++            }
++        }
+         if gameAlive {
+-            sawProcess = true
+             if sessionMessage == "Starting…" { sessionMessage = "" }
+         } else if !serverAlive && (sawProcess || launchTaskFinished) {
+             // Timeout state keeps being polled: once wineserver finally
+@@ -2347,6 +2407,8 @@ final class LibraryModel: ObservableObject {
+     }
+     @discardableResult
+     private func finish() -> Bool {
++        exitFinishCalled = true
++        fputs("[exit-diag] finish() \(exitDiagText())\n", stderr)
+         // fix26 hard guard: never return to the library while the game
+         // process or wineserver is still alive (fake return left sound
+         // playing and blocked the next game). sawProcess=false does NOT
+@@ -2363,15 +2425,22 @@ final class LibraryModel: ObservableObject {
+                 menu = true
+                 sessionMessage = L("The game has not closed yet, so you are still in it. Open the menu to force-close Madeira.")
+             }
++            exitFinishRefused = "notSawProcess+launchTaskRunning"
+             fputs("[exit] finish() refused: launch task still running, no process seen\n", stderr)
++            fputs("[exit-diag] finish refused \(exitDiagText())\n", stderr)
+             return false
+         }
+-        if wine_process_is_running() != 0 || wineserver_is_running() != 0 {
++        let gameAlive = wine_process_is_running() != 0
++        let serverAlive = wineserver_is_running() != 0
++        exitDiagGameAlive = gameAlive; exitDiagServerAlive = serverAlive
++        if gameAlive || serverAlive {
+             exitPhase = "timeout-still-running"
+             forceCloseOffered = true
+             menu = true
+             sessionMessage = L("The game has not closed yet, so you are still in it. Open the menu to force-close Madeira.")
+-            fputs("[exit] finish() refused: game=\(wine_process_is_running()) wineserver=\(wineserver_is_running()) still running\n", stderr)
++            exitFinishRefused = gameAlive ? "gameAlive" : "serverAlive"
++            fputs("[exit] finish() refused: game=\(gameAlive ? 1 : 0) wineserver=\(serverAlive ? 1 : 0) still running\n", stderr)
++            fputs("[exit-diag] finish refused \(exitDiagText())\n", stderr)
+             return false
+         }
+         // Release held input and per-game key remaps before the library
+@@ -2419,6 +2488,10 @@ final class LibraryModel: ObservableObject {
+         ThermalPacing.shared.end()
+         fputs("[frontend] returned to library\n", stderr)
+         LogSummary.writeLater(from: LogStore.shared.logURL, source: "madeira-log.txt (this session)")
++        // GPT review: only now, after all cleanup, mark success; an
++        // earlier mark would claim success if cleanup then failed.
++        exitFinishSucceeded = true; exitFinishRefused = "-"
++        fputs("[exit-diag] finish succeeded \(exitDiagText())\n", stderr)
+         return true
+     }
+ }
+@@ -2870,11 +2943,11 @@ struct LibraryArtwork: View {
+                                     Color(hue: CoverPlaceholder.hue(for: entry.title), saturation: 0.65, brightness: 0.25)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing)
+             VStack(spacing: 4) {
+-                Text(CoverPlaceholder.initial(for: entry.title))
++                Text(CoverPlaceholder.initial(for: entry.displayName))
+                     .font(.system(size: max(20, geometry.size.width * 0.34), weight: .bold))
+                     .foregroundStyle(.white.opacity(0.92))
+                 if geometry.size.width >= 70 {
+-                    Text(entry.title).font(.caption.weight(.semibold))
++                    Text(entry.displayName).font(.caption.weight(.semibold))
+                         .foregroundStyle(.white.opacity(0.92))
+                         .multilineTextAlignment(.center).lineLimit(3)
+                         .padding(.horizontal, 6)
+@@ -3679,7 +3752,7 @@ enum LibraryGrouping {
+ extension LibraryGrouping.Game {
+     /// A game you added; `position` is its index in LibraryModel.entries.
+     init(entry: LibraryEntry, position: Int) {
+-        self.init(source: .entry(entry.id), title: entry.title, installed: true,
++        self.init(source: .entry(entry.id), title: entry.displayName, installed: true,
+                   lastPlayed: entry.lastPlayed, bytes: entry.folderBytes, position: position)
+     }
+ }
+@@ -3720,7 +3793,7 @@ struct LibraryGroupedGames<LocalCell: View>: View {
+         var steamEntries: [Int: (position: Int, entry: LibraryEntry)] = [:]
+         for (position, entry) in library.entries.enumerated() where entry.desktop != true && entry.listedInLibrary {
+             if let appID = entry.steamAppID { steamEntries[appID] = (position, entry) }
+-            else if query.isEmpty || entry.title.localizedCaseInsensitiveContains(query) {
++            else if query.isEmpty || entry.title.localizedCaseInsensitiveContains(query) || entry.displayName.localizedCaseInsensitiveContains(query) {
+                 result.entries[entry.id] = entry
+                 result.games.append(LibraryGrouping.Game(entry: entry, position: position))
+             }
+@@ -3866,12 +3939,12 @@ struct LibraryView: View {
+     @ObservedObject private var steamLibrary = SteamOwnedLibrary.shared
+     private var entries: [LibraryEntry] {
+         // Steam games are listed in their own section (SteamGames.swift).
+-        let visible = model.entries.filter { $0.desktop != true && $0.listedInLibrary && $0.steamAppID == nil && $0.epicAppName == nil && $0.gogProductID == nil && $0.itchGameID == nil && $0.eaOfferID == nil && (search.isEmpty || $0.title.localizedCaseInsensitiveContains(search)) }
++        let visible = model.entries.filter { $0.desktop != true && $0.listedInLibrary && $0.steamAppID == nil && $0.epicAppName == nil && $0.gogProductID == nil && $0.itchGameID == nil && $0.eaOfferID == nil && (search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) || $0.displayName.localizedCaseInsensitiveContains(search)) }
+         if sort == "added" { return visible.reversed() }
+         return visible.sorted {
+             if sort == "played", $0.lastPlayed != $1.lastPlayed { return ($0.lastPlayed ?? .distantPast) > ($1.lastPlayed ?? .distantPast) }
+             if sort == "size", $0.folderBytes != $1.folderBytes { return ($0.folderBytes ?? -1) > ($1.folderBytes ?? -1) }
+-            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
++            return $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+         }
+     }
+     /// The games you added in the page's order, for the controller's focus. Grouping
+@@ -4333,7 +4406,7 @@ struct LibraryView: View {
+                     // One short row per game.
+                     HStack(spacing: 10) {
+                         LibraryArtwork(entry: entry).frame(width: 28, height: 42).clipShape(RoundedRectangle(cornerRadius: 5))
+-                        Text(entry.title).font(.subheadline.weight(.semibold)).lineLimit(1)
++                        Text(entry.displayName).font(.subheadline.weight(.semibold)).lineLimit(1)
+                         Spacer(minLength: 6)
+                         LibraryBadges(entry: entry).foregroundStyle(.secondary).fixedSize()
+                     }.padding(.horizontal, 8).padding(.vertical, 5)
+@@ -4342,7 +4415,7 @@ struct LibraryView: View {
+                     HStack(spacing: 14) {
+                         LibraryArtwork(entry: entry).frame(width: 48, height: 72).clipShape(RoundedRectangle(cornerRadius: 8))
+                         VStack(alignment: .leading, spacing: 8) {
+-                            Text(entry.title).font(.headline).lineLimit(2); LibraryBadges(entry: entry).foregroundStyle(.secondary)
++                            Text(entry.displayName).font(.headline).lineLimit(2); LibraryBadges(entry: entry).foregroundStyle(.secondary)
+                         }
+                         Spacer(minLength: 0)
+                         Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+@@ -4353,7 +4426,7 @@ struct LibraryView: View {
+                             .modifier(LibraryCardArtworkPress { pressed, bounds in
+                                 AmbientGlowItem(id: "entry-\(entry.id)", seed: entry.id.hashValue, art: .library(entry), pressed: pressed, bounds: bounds)
+                             })
+-                        Text(entry.title).font(.subheadline.weight(.semibold)).lineLimit(2)
++                        Text(entry.displayName).font(.subheadline.weight(.semibold)).lineLimit(2)
+                         LibraryBadges(entry: entry).foregroundStyle(.secondary)
+                     }.padding(4)
+                 }
+@@ -4470,7 +4543,7 @@ struct DisplayTweakSlider: View {
+     var body: some View {
+         VStack(alignment: .leading, spacing: 4) {
+             HStack {
+-                Text(title)
++                Text(L(title))
+                 Spacer()
+                 Text(preview.map { "\(Int((value * 100).rounded()))% (\($0))" }
+                      ?? "\(Int((value * 100).rounded()))%")
+@@ -4483,7 +4556,7 @@ struct DisplayTweakSlider: View {
+                 }
+             }
+             Slider(value: $value, in: LibraryEntry.displayZoomRange, step: 0.01)
+-            Text(note).font(.caption).foregroundStyle(.secondary)
++            Text(L(note)).font(.caption).foregroundStyle(.secondary)
+         }
+     }
+ }
+@@ -4494,7 +4567,7 @@ struct SessionTweakSlider: View {
+     @Binding var value: Double
+     var preview: String? = nil
+     var body: some View {
+-        LabeledContent(title) {
++        LabeledContent(L(title)) {
+             HStack {
+                 Text(preview.map { "\(Int((value * 100).rounded()))% (\($0))" }
+                      ?? "\(Int((value * 100).rounded()))%")
+@@ -4758,7 +4831,7 @@ struct LibraryDetail: View {
+             case .advanced: advancedPage
+             }
+         }
+-        .navigationTitle(page.title).navigationBarTitleDisplayMode(.inline)
++        .navigationTitle(L(page.title)).navigationBarTitleDisplayMode(.inline)
+     }
+ 
+     @ViewBuilder private var displayPage: some View {
+@@ -4885,7 +4958,7 @@ struct LibraryDetail: View {
+             Text("Fills any remaining bars with the game's blurred cover picture (static, cached). No cover = plain black.").font(.caption).foregroundStyle(.secondary)
+             // fix25: fill the screen, no bars, balance stretch vs crop.
+             Toggle("Fill screen (no bars)", isOn: Binding(get: { entry.effectiveFillScreen }, set: { entry.fillScreen = $0 ? nil : false }))
+-            LabeledContent("Fill balance \(Int((entry.effectiveFillBalance * 100).rounded()))%") {
++            LabeledContent(String(format: L("Fill balance %lld%%"), Int((entry.effectiveFillBalance * 100).rounded()))) {
+                 Slider(value: Binding(get: { entry.effectiveFillBalance },
+                                       set: { entry.fillBalance = abs($0 - 0.5) <= 0.005 ? nil : ($0 * 100).rounded() / 100 }),
+                        in: 0...1, step: 0.01)
+@@ -4897,7 +4970,7 @@ struct LibraryDetail: View {
+                     shapeAspect: Double(parts[0]) / Double(parts[1]),
+                     screenAspect: ResolutionChoices.aspect(ResolutionChoices.screen),
+                     balance: entry.effectiveFillBalance)
+-                Text(String(format: "At this balance: about %.0f%% distortion, %.0f%% cropped in total (half per side). Selected size above; the actual output size is shown in the session menu and heat log.", preview.distortionPercent, preview.cropPercent))
++                Text(String(format: L("At this balance: about %.0f%% distortion, %.0f%% cropped in total (half per side). Selected size above; the actual output size is shown in the session menu and heat log."), preview.distortionPercent, preview.cropPercent))
+                     .font(.caption).foregroundStyle(.secondary)
+             }
+             Button("Restore complete picture") {
+@@ -5112,7 +5185,16 @@ struct LibraryDetail: View {
+ 
+     @ViewBuilder private var libraryPage: some View {
+         if entry.desktop != true { Section("Library details") {
+-            TextField("Title", text: $entry.title)
++            // fix27: rename freely; display only, original title kept.
++            TextField("Rename game", text: Binding(
++                get: { entry.customDisplayName ?? "" },
++                set: { entry.customDisplayName = $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }))
++            if entry.customDisplayName != nil {
++                Button("Restore original name") { entry.customDisplayName = nil }
++            }
++            LabeledContent("Original name", value: entry.title)
++            Text("The name shown in the library. The game folder, saves and settings do not change.")
++                .font(.caption).foregroundStyle(.secondary)
+             Button("Find on Steam", systemImage: "magnifyingglass") { findCover = true }
+             Button("Choose cover image", systemImage: "photo") { importCover = true }
+             if entry.coverFile != nil { Button((entry.steamAppID ?? entry.steamID) != nil ? L("Use Steam artwork") : L("Remove cover image")) { entry.coverFile = nil } }
+@@ -5174,7 +5256,7 @@ struct LibraryDetail: View {
+                     HStack(spacing: 20) {
+                         artwork(backdrop: false).frame(width: 120, height: 180).clipShape(RoundedRectangle(cornerRadius: 14))
+                         VStack(alignment: .leading, spacing: 12) {
+-                            Text(entry.title).font(.title2.bold())
++                            Text(entry.displayName).font(.title2.bold())
+                             LibraryBadges(entry: entry)
+                             if let appID = entry.steamAppID, let summary = SteamOwnedLibrary.shared.playtime[appID]?.summary {
+                                 Text(summary).font(.subheadline).foregroundStyle(.secondary)
+@@ -5231,9 +5313,9 @@ struct LibraryDetail: View {
+                         ForEach(group, id: \.self) { item in
+                             NavigationLink(value: item) {
+                                 if let value = summary(item) {
+-                                    LabeledContent { Text(value).lineLimit(1) } label: { Label(item.title, systemImage: item.symbol) }
++                                    LabeledContent { Text(value).lineLimit(1) } label: { Label(L(item.title), systemImage: item.symbol) }
+                                 } else {
+-                                    Label(item.title, systemImage: item.symbol)
++                                    Label(L(item.title), systemImage: item.symbol)
+                                 }
+                             }
+                         }
+@@ -6313,7 +6395,7 @@ struct KeyRemapSettings: View {
+                     applyWASD(on)
+                 }))
+             ForEach(keys, id: \.self) { key in
+-                Picker("Key \(key) acts as", selection: Binding(
++                Picker(String(format: L("Key %@ acts as"), key), selection: Binding(
+                     get: { let v = effective[key] ?? key; return targets.contains(v) ? v : key },   // legacy/corrupt value (e.g. Space) shows as unmapped
+                     set: { value in
+                         // W->W deletes the remap; swaps and shared targets
+@@ -6325,7 +6407,8 @@ struct KeyRemapSettings: View {
+                         }
+                         applyRemap(key: key, value: value)
+                     })) {
+-                    ForEach(targets, id: \.self) { Text($0).tag($0) }
++                    // Display label localized; tag (stored value) unchanged.
++                    ForEach(targets, id: \.self) { Text(L($0)).tag($0) }
+                 }.pickerStyle(.menu)
+             }
+             Button("Reset key remapping") {
+@@ -6339,13 +6422,13 @@ struct KeyRemapSettings: View {
+                 .font(.caption).foregroundStyle(.secondary)
+         }
+         .confirmationDialog(
+-            pendingConflict.map { "Key \($0.other) already acts as \($0.value)" } ?? "",
++            pendingConflict.map { String(format: L("Key %@ already acts as %@"), $0.other, L($0.value)) } ?? "",
+             isPresented: Binding(get: { pendingConflict != nil },
+                                  set: { if !$0 { pendingConflict = nil } }),
+             titleVisibility: .visible
+         ) {
+             if let pending = pendingConflict {
+-                Button("Share \(pending.value) between \(pending.other) and \(pending.key)") {
++                Button(String(format: L("Share %@ between %@ and %@"), L(pending.value), pending.other, pending.key)) {
+                     applyRemap(key: pending.key, value: pending.value)
+                     pendingConflict = nil
+                 }
+@@ -6519,7 +6602,7 @@ struct LibraryHUD: View {
+                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { coverFrame = $0; LaunchCurtain.shared.track($0) }
+                     .opacity(coverLanded ? 1 : 0)
+                     .modifier(LaunchEntrance(visible: launchVisible, step: 0, rise: CGSize(width: 0, height: 26), scale: 0.84, still: curtained))
+-                Text(entry.title).font(.title2.bold()).multilineTextAlignment(.center)
++                Text(entry.displayName).font(.title2.bold()).multilineTextAlignment(.center)
+                     .modifier(LaunchEntrance(visible: launchVisible, step: 1, rise: CGSize(width: 0, height: 14), still: curtained))
+                 if dockStart.failure == nil {
+                     ProgressView().tint(.white).modifier(LaunchEntrance(visible: launchVisible, step: 2, still: curtained))
+@@ -6602,7 +6685,7 @@ struct LibraryHUD: View {
+                 .opacity(coverLanded ? 1 : 0)
+                 .modifier(LaunchEntrance(visible: launchVisible, step: 0, rise: CGSize(width: -36, height: 0), scale: 0.86, still: curtained))
+             VStack(alignment: .leading, spacing: short ? 10 : 14) {
+-                Text(entry.title).font(.system(size: short ? 28 : 38, weight: .bold))
++                Text(entry.displayName).font(.system(size: short ? 28 : 38, weight: .bold))
+                     .lineLimit(2).minimumScaleFactor(0.6)
+                     .modifier(LaunchEntrance(visible: launchVisible, step: 1, rise: CGSize(width: 22, height: 0), still: curtained))
+                 launchWideStatus.modifier(LaunchEntrance(visible: launchVisible, step: 2, rise: CGSize(width: 22, height: 0), still: curtained))
+@@ -6776,7 +6859,7 @@ struct LibraryHUD: View {
+                                    preview: model.sessionWindowPreview)
+                 Text("Changes the game window size. The effect depends on the game. Restart the game to apply. Non-native ratios may be cropped by the game itself (common with Unity).").font(.caption).foregroundStyle(.secondary)
+                 Toggle("Fill screen (no bars)", isOn: $model.fillScreen)
+-                LabeledContent("Fill balance \(Int((model.fillBalance * 100).rounded()))%") {
++                LabeledContent(String(format: L("Fill balance %lld%%"), Int((model.fillBalance * 100).rounded()))) {
+                     Slider(value: $model.fillBalance, in: 0...1, step: 0.01)
+                 }
+                 Text("Left = stretch (complete, taller), right = crop (undistorted, sides cut), middle splits both. Off above = original letterbox. Applies at once.").font(.caption).foregroundStyle(.secondary)
+@@ -6791,7 +6874,7 @@ struct LibraryHUD: View {
+                         let preview = GameSurfaceLayout.rectPreview(
+                             rect: live.rect, bounds: live.bounds,
+                             shapeAspect: Double(drawable.width / drawable.height))
+-                        Text(String(format: "Selected %@ · actual output %.0f×%.0f · about %.0f%% distortion, %.0f%% cropped left/right, %.0f%% cropped top/bottom (actual display rect, Zoom included).", entry.resolution, drawable.width, drawable.height, preview.distortionPercent, preview.cropXPercent, preview.cropYPercent))
++                        Text(String(format: L("Selected %@ · actual output %.0f×%.0f · about %.0f%% distortion, %.0f%% cropped left/right, %.0f%% cropped top/bottom (actual display rect, Zoom included)."), entry.resolution, drawable.width, drawable.height, preview.distortionPercent, preview.cropXPercent, preview.cropYPercent))
+                             .font(.caption).foregroundStyle(.secondary)
+                     } else {
+                         let parts = entry.resolution.lowercased().split(separator: "x").compactMap { Int($0) }
+@@ -6802,7 +6885,7 @@ struct LibraryHUD: View {
+                             shapeAspect: shapeAspect,
+                             screenAspect: ResolutionChoices.aspect(ResolutionChoices.screen),
+                             balance: model.fillBalance)
+-                        Text(String(format: "Selected %@ · actual output %.0f×%.0f · about %.0f%% distortion, %.0f%% cropped total (estimate).", entry.resolution, drawable.width, drawable.height, preview.distortionPercent, preview.cropPercent))
++                        Text(String(format: L("Selected %@ · actual output %.0f×%.0f · about %.0f%% distortion, %.0f%% cropped total (estimate)."), entry.resolution, drawable.width, drawable.height, preview.distortionPercent, preview.cropPercent))
+                             .font(.caption).foregroundStyle(.secondary)
+                     }
+                 }
+@@ -6932,6 +7015,14 @@ struct LibraryHUD: View {
+                     SteamCloudQuitRow(appID: appID)
+                 }
+                 Divider()
++                // fix27 exit diagnostics: screenshot this if exit fails.
++                Text("Exit diagnostics").font(.headline)
++                TimelineView(.periodic(from: .now, by: 1)) { _ in
++                    Text(model.exitDiagText()).font(.caption.monospaced())
++                        .foregroundStyle(.secondary).textSelection(.enabled)
++                }
++                Text("If Quit / Close does not return to the library, screenshot this line and send the log.")
++                    .font(.caption).foregroundStyle(.secondary)
+                 // Red label and symbol; the menu's .primary style would otherwise win.
+                 Button(role: .destructive) { model.requestQuit() } label: {
+                     Label("Quit game", systemImage: "stop.circle").foregroundStyle(.red)
+diff --git a/app/Madeira/LibraryGridPage.swift b/app/Madeira/LibraryGridPage.swift
+index 570d7dd..b331283 100644
+--- a/app/Madeira/LibraryGridPage.swift
++++ b/app/Madeira/LibraryGridPage.swift
+@@ -195,7 +195,7 @@ struct LibraryGridPageModel: Equatable {
+     var steam: [Int: SteamGamesRules.Item] = [:]
+ 
+     static func == (a: Self, b: Self) -> Bool {
+-        a.blocks == b.blocks && a.steam == b.steam && a.entries.mapValues(\.title) == b.entries.mapValues(\.title)
++        a.blocks == b.blocks && a.steam == b.steam && a.entries.mapValues(\.displayName) == b.entries.mapValues(\.displayName)
+     }
+ 
+     struct Inputs {
+@@ -334,7 +334,7 @@ struct LibraryGridPageModel: Equatable {
+         var steamEntries: [Int: (position: Int, entry: LibraryEntry)] = [:]
+         for (position, entry) in library.entries.enumerated() where entry.desktop != true {
+             if let appID = entry.steamAppID { steamEntries[appID] = (position, entry) }
+-            else if query.isEmpty || entry.title.localizedCaseInsensitiveContains(query) {
++            else if query.isEmpty || entry.title.localizedCaseInsensitiveContains(query) || entry.displayName.localizedCaseInsensitiveContains(query) {
+                 entries[entry.id] = entry
+                 games.append(LibraryGrouping.Game(entry: entry, position: position))
+             }
+@@ -408,7 +408,7 @@ struct LibraryGridPageModel: Equatable {
+         switch card {
+         case .entry(let id):
+             guard let entry = entries[id] else { return nil }
+-            return LibraryCardLabel(title: entry.title, format: LibraryBadges.formatTexts(entry, note: nil),
++            return LibraryCardLabel(title: entry.displayName, format: LibraryBadges.formatTexts(entry, note: nil),
+                                     size: LibraryBadges.sizeText(entry))
+         case .steam(let id):
+             guard let item = steam[id] else { return nil }
+diff --git a/app/Madeira/Localizable.xcstrings b/app/Madeira/Localizable.xcstrings
+index ba1f8f7..fff3bb4 100644
+--- a/app/Madeira/Localizable.xcstrings
++++ b/app/Madeira/Localizable.xcstrings
+@@ -1465,6 +1465,7 @@
+     },
+     "Advanced": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "高级"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -1907,6 +1908,7 @@
+     },
+     "Aspect & scaling": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "画面比例与缩放"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -2587,6 +2589,7 @@
+     },
+     "Cancel": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "取消"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -3199,6 +3202,7 @@
+     },
+     "Choose cover image": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "选择封面图"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -3335,6 +3339,7 @@
+     },
+     "Close Madeira": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "强制退出整个应用"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -3437,6 +3442,7 @@
+     },
+     "Close requested. Confirm any in-game exit dialog.": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "已请求关闭。确认游戏内的退出对话框。"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -3539,6 +3545,7 @@
+     },
+     "Closes the running session. Unsaved progress will be lost.": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "关闭当前游戏。未保存进度会丢失。"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -3777,6 +3784,7 @@
+     },
+     "Control opacity": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "按键透明度"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -3811,6 +3819,7 @@
+     },
+     "Control size": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "按键大小"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -4865,6 +4874,7 @@
+     },
+     "Desktop": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "桌面"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -4933,6 +4943,7 @@
+     },
+     "Diagnostics": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "诊断"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -5205,6 +5216,7 @@
+     },
+     "Display": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "显示设置"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -5307,6 +5319,7 @@
+     },
+     "Done": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "完成"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -5783,6 +5796,7 @@
+     },
+     "Eco mode": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "省电模式"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -5851,6 +5865,7 @@
+     },
+     "Edit buttons from the in-game menu.": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "在游戏内菜单里编辑按键。"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -5885,6 +5900,7 @@
+     },
+     "Edit controls": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "编辑按键"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -6327,6 +6343,7 @@
+     },
+     "Executable": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "可执行文件"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -7109,6 +7126,7 @@
+     },
+     "Find on Steam": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "在 Steam 查找"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -10135,6 +10153,7 @@
+     },
+     "Keyboard": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "键盘"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -10475,6 +10494,7 @@
+     },
+     "Launch": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "启动"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -10679,6 +10699,7 @@
+     },
+     "Library details": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "游戏库详情"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -12005,6 +12026,7 @@
+     },
+     "Mouse & pointer": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "鼠标与指针"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -13637,6 +13659,7 @@
+     },
+     "On screen": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "屏幕按键"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -13773,6 +13796,7 @@
+     },
+     "Opacity": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "透明度"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -14079,6 +14103,7 @@
+     },
+     "Other games": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "其他游戏"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -14929,6 +14954,7 @@
+     },
+     "Performance overlay": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "性能监控"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -15371,6 +15397,7 @@
+     },
+     "Quit game": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "正常退出游戏"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -16221,6 +16248,7 @@
+     },
+     "Remove from library": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "从游戏库移除"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -16867,6 +16895,7 @@
+     },
+     "Resolution": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "分辨率"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -17683,6 +17712,7 @@
+     },
+     "Search your library": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "搜索游戏库"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -17921,6 +17951,7 @@
+     },
+     "Session": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "游戏菜单"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -19383,6 +19414,7 @@
+     },
+     "Size": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "大小"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -21525,6 +21557,7 @@
+     },
+     "The game did not respond to Quit game. This closes Madeira at once: unsaved progress, and settings the game changed in this session, are lost.": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "游戏没响应退出。这会立刻关闭 Madeira：未保存进度和本局改的设置会丢失。"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -22647,6 +22680,7 @@
+     },
+     "Touch controls": {
+       "localizations": {
++        "zh-Hans": {"stringUnit": {"state": "translated", "value": "触控按键"}},
+         "de": {
+           "stringUnit": {
+             "state": "translated",
+@@ -25636,7 +25670,87 @@
+           }
+         }
+       }
+-    }
++    },
++    "Controls": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "操控设置"}}}},
++    "Compatibility": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "兼容性"}}}},
++    "Settings files": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "设置文件"}}}},
++    "Zoom": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "缩放"}}}},
++    "Vertical completeness": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "上下完整性"}}}},
++    "Horizontal completeness": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "左右完整性"}}}},
++    "Vertical window": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "上下窗口"}}}},
++    "Horizontal window": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "左右窗口"}}}},
++    "Reset all (100%)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "全部恢复 100%"}}}},
++    "Restore complete picture": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "恢复完整画面"}}}},
++    "Blurred background fill": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "模糊填黑边"}}}},
++    "Fill screen (no bars)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "铺满屏幕（无黑边）"}}}},
++    "Fill screen": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "铺满屏幕"}}}},
++    "Heat diagnostics log": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "发热诊断日志"}}}},
++    "Original scaling (heat comparison)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "原版缩放（发热对比）"}}}},
++    "Original scaling (heat)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "原版缩放（发热对比）"}}}},
++    "Original launch arguments (heat comparison)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "原版启动参数（发热对比）"}}}},
++    "Original launch arguments (heat, restart)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "原版启动参数（发热对比，需重启）"}}}},
++    "Original window size (heat comparison)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "原版窗口尺寸（发热对比）"}}}},
++    "Original window size (heat, restart)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "原版窗口尺寸（发热对比，需重启）"}}}},
++    "Unity: lock 16:9": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "Unity：锁定 16:9"}}}},
++    "Unity: 4:3 window (experimental)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "Unity：4:3 窗口（实验）"}}}},
++    "Search resolutions (1920, 3:2, 1080p…)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "搜索分辨率（1920、3:2、1080p…）"}}}},
++    "Width": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "宽"}}}},
++    "Height": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "高"}}}},
++    "Use custom": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "使用自定义"}}}},
++    "Map top-left ~ to Esc": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "左上角按键作为 ESC"}}}},
++    "On: the top-left ~ key acts as Esc (Magic Keyboard has no Esc row). Off: it types ` and ~ again. Saved per game.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "开：左上角 ~ 键当 ESC（妙控键盘没有 ESC 行）。关：恢复打 ` 和 ~。按游戏保存。"}}}},
++    "Key remapping (this game)": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "按键映射（本游戏）"}}}},
++    "WASD as arrow keys": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "WASD 当方向键"}}}},
++    "Reset key remapping": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "恢复默认键位"}}}},
++    "Examples: B acts as K; W/A/S/D act as Up/Left/Down/Right. Applies at once in game, saved per game. Space cannot be remapped.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "例：B 改为 K；W/A/S/D 改为上/左/下/右。游戏内立即生效，按游戏保存。空格不能改。"}}}},
++    "Key %@ acts as": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "按键 %@ 改为"}}}},
++    "Key %@ already acts as %@": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "按键 %@ 已经改为 %@"}}}},
++    "Share %@ between %@ and %@": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "%2$@ 和 %3$@ 共用 %1$@"}}}},
++    "Both keys will send the same key. It releases only when both are let go.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "两个键发送同一个键，两个都松开才释放。"}}}},
++    "Up": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "上"}}}},
++    "Down": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "下"}}}},
++    "Left": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "左"}}}},
++    "Right": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "右"}}}},
++    "Return": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "回车"}}}},
++    "Esc": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "ESC"}}}},
++    "Ctrl": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "Ctrl"}}}},
++    "Shift": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "Shift"}}}},
++    "Alt": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "Alt"}}}},
++    "Tab": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "Tab"}}}},
++    "Button style": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "按键样式"}}}},
++    "Exit diagnostics": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "退出诊断"}}}},
++    "If Quit / Close does not return to the library, screenshot this line and send the log.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "如果退出/关闭回不了游戏库，截图这一行并发日志。"}}}},
++    "Close game, back to library": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "尝试关闭游戏并返回游戏库"}}}},
++    "Use this if Quit game does nothing. Sends Alt+F4 and closes the desktop; returns to the library only once the game really stops. If it still will not stop, the menu offers Close Madeira. Unsaved game progress is lost.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "正常退出没反应时用这个。发送 Alt+F4 并关闭桌面；游戏真的停了才回游戏库。还是停不了，菜单会给出强制退出。未保存进度会丢失。"}}}},
++    "The game did not close, so you are still in it. Open the menu to force-close Madeira.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "游戏没关掉，你还在游戏里。打开菜单强制退出 Madeira。"}}}},
++    "Closing the game…": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "正在关闭游戏…"}}}},
++    "Rename game": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "修改游戏名称"}}}},
++    "Restore original name": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "恢复原名"}}}},
++    "Original name": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "原名"}}}},
++    "The name shown in the library. The game folder, saves and settings do not change.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "游戏库里显示的名字。游戏文件夹、存档和设置都不变。"}}}},
++    "100% = the chosen aspect ratio fitted to the whole screen, proportional, never stretched. Pick the ratio in Resolution (16:9 / 4:3 / 3:2 / 16:10 / 21:9); Zoom is a single scale, no double zoom.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "100% = 所选比例等比例贴合全屏，永不拉伸。在分辨率里选比例（16:9 / 4:3 / 3:2 / 16:10 / 21:9）；缩放只放大一次。"}}}},
++    "Height only, centred, independent of width. Lower makes the picture shorter; it shows no extra scene. Different from horizontal distorts. Applies at once.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "只调高度，居中，与宽度无关。拉低画面变矮；不会多露内容。与左右不同会变形。立即生效。"}}}},
++    "Width only, centred, independent of height. Lower makes the picture narrower; it shows no extra scene. Different from vertical distorts. Applies at once.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "只调宽度，居中，与高度无关。拉低画面变窄；不会多露内容。与上下不同会变形。立即生效。"}}}},
++    "Changes the game window height. The effect depends on the game: it may show more or less scene, add bars, crop or distort. Restart the game to apply.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "改变游戏窗口高度。效果看游戏：可能多露或少露内容、加黑边、裁切或变形。重启游戏生效。"}}}},
++    "Changes the game window width. The effect depends on the game: it may show more or less scene, add bars, crop or distort. Restart the game to apply.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "改变游戏窗口宽度。效果看游戏：可能多露或少露内容、加黑边、裁切或变形。重启游戏生效。"}}}},
++    "Unity only. Resolution and window sliders change size only, ratio stays 16:9 so nothing is cropped inside the game. Bars remain. Restart to apply.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "仅 Unity。分辨率和窗口滑杆只改大小，比例保持 16:9，游戏内部不裁切。黑边还在。重启生效。"}}}},
++    "Fills any remaining bars with the game's blurred cover picture (static, cached). No cover = plain black.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "用游戏封面模糊图填剩余黑边（静态缓存）。没封面 = 纯黑。"}}}},
++    "Left = stretch only (complete picture, characters taller). Right = crop only (no distortion, sides cut). Middle splits both. Applies at once in game; completeness sliders do not stack on balance.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "左 = 只拉伸（画面完整，人物变高）。右 = 只裁切（不变形，两边切掉）。中间各一半。游戏内立即生效；完整性滑杆不叠加。"}}}},
++    "Three separate switches so heat can be blamed on one change at a time: scaling = letterbox, no fill or blur (immediate); launch arguments = no Unity size arguments; window size = no forced window size. Restart the game for the last two.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "三个独立开关，一次只查一个发热原因：缩放 = 黑边模式无填充模糊（立即）；启动参数 = 不加 Unity 尺寸参数；窗口尺寸 = 不强制窗口大小。后两个重启游戏生效。"}}}},
++    "Logs thermal state, refresh rate, actual render size and display settings every 5 seconds while playing. For comparing heat between settings.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "游玩时每 5 秒记录温度、刷新率、实际渲染尺寸和显示设置。用来对比不同设置的发热。"}}}},
++    "Unity only, restart to apply. Game window becomes 4:3 and overrides the 16:9 lock. The game may crop or show empty edges.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "仅 Unity，重启生效。游戏窗口变 4:3，覆盖 16:9 锁定。游戏可能裁切或露空边。"}}}},
++    "100% = chosen aspect fitted to the whole screen, proportional, never stretched. Single scale, no double zoom. Applies at once.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "100% = 所选比例等比例贴合全屏，永不拉伸。只放大一次。立即生效。"}}}},
++    "Lower to narrow that side and bring edges in; raising past full-screen only crops. Works at every ratio (16:9, 4:3, 3:2, 16:10, 21:9), also after window changes. No extra scene. Different values distort. Applies at once.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "拉低把那侧收窄带回边缘；拉过全屏只会裁切。所有比例都能用（16:9、4:3、3:2、16:10、21:9），改窗口后也能用。不会多露内容。两值不同会变形。立即生效。"}}}},
++    "Changes the game window size. The effect depends on the game. Restart the game to apply. Non-native ratios may be cropped by the game itself (common with Unity).": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "改变游戏窗口大小。效果看游戏。重启游戏生效。非原生比例可能被游戏内部裁切（Unity 常见）。"}}}},
++    "Left = stretch (complete, taller), right = crop (undistorted, sides cut), middle splits both. Off above = original letterbox. Applies at once.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "左 = 拉伸（完整，变高），右 = 裁切（不变形，两边切），中间各一半。关掉上面 = 原版黑边。立即生效。"}}}},
++    "The game has not closed yet, so you are still in it. Open the menu to force-close Madeira.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "游戏还没关掉，你还在游戏里。打开菜单强制退出 Madeira。"}}}},
++    "WASD as arrow keys conflicts with existing remapping": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "WASD 当方向键与现有改键冲突"}}}},
++    "Overwrite with WASD arrows": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "用 WASD 方向键覆盖"}}}},
++    "Existing WASD or arrow-key remaps for this game will be replaced or shared.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "这个游戏现有的 WASD 或方向键改键会被替换或共用。"}}}},
++    "Fill balance %lld%%": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "铺满平衡 %lld%%"}}}},
++    "At this balance: about %.0f%% distortion, %.0f%% cropped in total (half per side). Selected size above; the actual output size is shown in the session menu and heat log.": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "当前平衡：约 %.0f%% 变形，左右共裁 %.0f%%（每边一半）。所选尺寸在上方；实际输出尺寸在游戏菜单和发热日志里。"}}}},
++    "Selected %@ · actual output %.0f×%.0f · about %.0f%% distortion, %.0f%% cropped left/right, %.0f%% cropped top/bottom (actual display rect, Zoom included).": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "所选 %@ · 实际输出 %.0f×%.0f · 约 %.0f%% 变形，左右裁 %.0f%%，上下裁 %.0f%%（实际显示区域，含缩放）。"}}}},
++    "Selected %@ · actual output %.0f×%.0f · about %.0f%% distortion, %.0f%% cropped total (estimate).": {"localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "所选 %@ · 实际输出 %.0f×%.0f · 约 %.0f%% 变形，共裁 %.0f%%（估计）。"}}}}
+   },
+   "version": "1.0"
+ }
+\ No newline at end of file
