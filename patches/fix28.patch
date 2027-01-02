@@ -1,0 +1,222 @@
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -2933,6 +2933,158 @@
+     }
+ }
+ 
++/// fix28 automatic cover: when a game has no chosen cover file and no
++/// Steam match, scan its own folder in drive_c for a picture that looks
++/// like cover/title art (cover/title/splash/poster/... by name, else
++/// the largest suitable image) and use that, so the user never has to
++/// add covers one by one. Read-only: nothing in the game folder, the
++/// library entry, saves or settings is changed. The scan runs once per
++/// game per app run (result, including "none", is cached), is capped
++/// (depth 4, 4000 entries) and only reads image headers to score the
++/// best few candidates. A chosen cover file and Steam artwork still
++/// win over the automatic one.
++enum AutoCover {
++    private static let lock = NSLock()
++    private static var cache: [String: (url: URL, key: String)?] = [:]
++    private static var images: [String: UIImage] = [:]
++
++    /// The automatic cover file and the cache key its art is kept
++    /// under (entry id + file modification time, so a replaced picture
++    /// is a different cover next run), or nil when the folder has no
++    /// suitable picture.
++    static func found(for entry: LibraryEntry) -> (url: URL, key: String)? {
++        let cacheKey = entry.id.uuidString + "|" + entry.relativePath
++        lock.lock(); let known = cache[cacheKey]; lock.unlock()
++        if let known { return known }
++        let result = scan(entry)
++        lock.lock(); cache[cacheKey] = .some(result); lock.unlock()
++        if let result {
++            LogStore.shared.log("[auto-cover] \(entry.title) -> \(result.url.lastPathComponent)")
++        }
++        return result
++    }
++
++    /// Downsampled (max 900 px) automatic cover for the SwiftUI
++    /// artwork views, decoded once and kept; nil when there is none.
++    static func image(for entry: LibraryEntry) -> UIImage? {
++        guard let found = found(for: entry) else { return nil }
++        lock.lock(); let known = images[found.key]; lock.unlock()
++        if let known { return known }
++        guard let source = CGImageSourceCreateWithURL(found.url as CFURL,
++                [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
++        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
++                                        kCGImageSourceCreateThumbnailWithTransform: true,
++                                        kCGImageSourceShouldCacheImmediately: true,
++                                        kCGImageSourceThumbnailMaxPixelSize: 900]
++        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
++        let image = UIImage(cgImage: cg)
++        lock.lock(); images[found.key] = image; lock.unlock()
++        return image
++    }
++
++    private static func scan(_ entry: LibraryEntry) -> (url: URL, key: String)? {
++        let relative = entry.relativePath
++        let lowered = relative.lowercased()
++        // The Desktop / Big Picture / Wine system entries are not games.
++        guard entry.desktop != true, !lowered.hasPrefix("windows/"),
++              !relative.split(separator: "/").contains("..") else { return nil }
++        let drive = LibraryModel.drive.standardizedFileURL
++        let target = drive.appendingPathComponent(relative).standardizedFileURL
++        guard target.path.hasPrefix(drive.path + "/") else { return nil }
++        var isDirectory: ObjCBool = false
++        let exists = FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory)
++        let folder = (exists && isDirectory.boolValue) ? target : target.deletingLastPathComponent()
++        guard folder.path != drive.path,
++              let walker = FileManager.default.enumerator(at: folder,
++                  includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey],
++                  options: [.skipsHiddenFiles]) else { return nil }
++
++        let extensions: Set<String> = ["jpg", "jpeg", "png", "webp", "bmp"]
++        let skipFolders: Set<String> = ["save", "saves", "savedata", "log", "logs", "cache",
++            "shadercache", "crash", "crashes", "backup", "backups", "node_modules",
++            "characters", "faces", "sv_actors", "enemies", "animations", "system"]
++        let badNames = ["icon", "cursor", "favicon", "sprite", "tileset", "autotile", "button"]
++        let exact: [String: Double] = ["cover": 100, "folder": 100, "poster": 100, "boxart": 100,
++            "keyart": 100, "capsule": 95, "library600x900": 95, "title": 95, "titlescreen": 95,
++            "titleimage": 95, "splash": 90, "banner": 80, "header": 80, "artwork": 65,
++            "mainmenu": 70, "main": 60, "background": 60, "backdrop": 60, "bg": 55, "logo": 20]
++        let contains: [(String, Double)] = [("cover", 80), ("poster", 80), ("keyart", 80),
++            ("title", 75), ("splash", 70), ("banner", 60), ("header", 55), ("artwork", 50),
++            ("background", 45), ("menu", 40), ("cg", 25), ("event", 25)]
++        let artFolders: Set<String> = ["img", "images", "image", "pictures", "picture",
++            "artwork", "covers", "cover", "title", "titles", "titles1", "titles2", "gui"]
++        func normalized(_ text: String) -> String {
++            text.lowercased().filter { $0.isLetter || $0.isNumber }
++        }
++        let folderName = normalized(folder.lastPathComponent)
++        let exeName = normalized(target.deletingPathExtension().lastPathComponent)
++        let gameName = normalized(entry.title)
++
++        var candidates: [(url: URL, score: Double, named: Bool)] = []
++        var visited = 0
++        for case let url as URL in walker {
++            visited += 1
++            if visited > 4000 { break }
++            let parts = Array(url.pathComponents.dropFirst(folder.pathComponents.count))
++            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
++            if values?.isDirectory == true {
++                if parts.count >= 4 || skipFolders.contains(url.lastPathComponent.lowercased()) {
++                    walker.skipDescendants()
++                }
++                continue
++            }
++            guard values?.isRegularFile == true,
++                  extensions.contains(url.pathExtension.lowercased()),
++                  let size = values?.fileSize, size >= 15_000, size <= 20_000_000 else { continue }
++            let stem = normalized(url.deletingPathExtension().lastPathComponent)
++            if badNames.contains(where: { stem.contains($0) }) { continue }
++            var score = 0.0
++            var named = false
++            if let value = exact[stem] {
++                score += value; named = true
++            } else {
++                for (word, value) in contains where stem.contains(word) {
++                    score += value; named = true; break
++                }
++            }
++            if !folderName.isEmpty, stem == folderName || stem == exeName { score += 30; named = true }
++            if gameName.count >= 4, stem.contains(gameName) || gameName.contains(stem), stem.count >= 4 {
++                score += 30; named = true
++            }
++            if parts.count == 1 { score += 25 } else if parts.count == 2 { score += 10 }
++            if parts.count >= 2, artFolders.contains(parts[parts.count - 2].lowercased()) { score += 15 }
++            score += min(30, log2(Double(size) / 15_000) * 5)
++            candidates.append((url, score, named))
++        }
++
++        // Score the best few by their real dimensions (header only).
++        var best: (url: URL, score: Double)?
++        for candidate in candidates.sorted(by: { $0.score > $1.score }).prefix(12) {
++            guard let source = CGImageSourceCreateWithURL(candidate.url as CFURL,
++                    [kCGImageSourceShouldCache: false] as CFDictionary),
++                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
++                  let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
++                  let height = properties[kCGImagePropertyPixelHeight] as? CGFloat,
++                  width >= 240, height >= 240 else { continue }
++            let aspect = width / height
++            guard aspect >= 0.35, aspect <= 2.6 else { continue }
++            // An unnamed picture is only the "largest image" fallback:
++            // it must be plainly big enough to read as cover art.
++            if !candidate.named, !(width >= 512 && height >= 384) { continue }
++            var score = candidate.score
++            if min(width, height) >= 600 { score += 20 } else if min(width, height) >= 400 { score += 12 }
++            // Cards are 2:3 portrait; landscape title art still works
++            // (centre-cropped), so it is only mildly preferred against.
++            score += 25 * max(0, 1 - abs(log(aspect / (2.0 / 3.0))))
++            if best == nil || score > best!.score { best = (candidate.url, score) }
++        }
++        guard let best else { return nil }
++        let modified = (try? FileManager.default.attributesOfItem(atPath: best.url.path))?[.modificationDate] as? Date
++        let stamp = Int((modified?.timeIntervalSinceReferenceDate ?? 0) * 1000)
++        return (best.url, "auto-\(entry.id.uuidString)-\(stamp)")
++    }
++}
++
+ struct LibraryArtwork: View {
+     let entry: LibraryEntry
+     var backdrop = false
+@@ -2962,6 +3114,9 @@
+                     image.resizable().scaledToFill()
+                         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
+                 } placeholder: { Color.clear }
++            } else if let image = AutoCover.image(for: entry) {   // fix28: recognised from the game folder
++                Image(uiImage: image).resizable().scaledToFill()
++                    .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
+             }
+         }
+         .frame(width: geometry.size.width, height: geometry.size.height)
+@@ -3328,6 +3483,8 @@
+                     .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path)
+             } else if let id = entry.steamID ?? entry.steamAppID, let url = SteamCatalog.cover(id) {
+                 image = await fetch(url)
++            } else {
++                image = AutoCover.image(for: entry)   // fix28
+             }
+         }
+         guard let image, image.size.width > 0 else { return nil }
+diff --git a/app/Madeira/LibraryCoverCache.swift b/app/Madeira/LibraryCoverCache.swift
+--- a/app/Madeira/LibraryCoverCache.swift
++++ b/app/Madeira/LibraryCoverCache.swift
+@@ -598,14 +598,20 @@
+         return Self(key: "steam-\(appID)", urls: urls)
+     }
+ 
+-    /// A game you added: its chosen cover file, else its store match's. A cover file that cannot be read falls back to the store match's candidates.
++    /// A game you added: its chosen cover file, else its store match's, else (fix28) the
++    /// picture recognised in its own folder (AutoCover). A cover file that cannot be read
++    /// falls back to the store match's candidates.
+     @MainActor static func entry(_ entry: LibraryEntry) -> Self? {
+         let steamID = entry.steamID ?? entry.steamAppID
+         if let name = entry.coverFile {
+             let (file, key) = coverFile(named: name)
+             return Self(key: key, file: file, urls: steamID.map { steam($0).urls } ?? [])
+         }
+-        return steamID.map { steam($0) }
++        if let steamID { return steam(steamID) }
++        if let auto = AutoCover.found(for: entry) {
++            return Self(key: auto.key, file: auto.url, urls: [])
++        }
++        return nil
+     }
+ 
+     @MainActor private static var modificationTimes: [String: Double] = [:]
+diff --git a/app/Madeira/LibraryGridHost.swift b/app/Madeira/LibraryGridHost.swift
+--- a/app/Madeira/LibraryGridHost.swift
++++ b/app/Madeira/LibraryGridHost.swift
+@@ -827,9 +827,8 @@
+         case .steam(let id): return "steam-\(id)"
+         case .entry(let id):
+             guard let entry = page?.entries[id] ?? LibraryModel.shared.entries.first(where: { $0.id == id }) else { return nil }
+-            if let name = entry.coverFile { return LibraryCoverCache.Source.coverFile(named: name).key }
+-            if let id = entry.steamID ?? entry.steamAppID { return "steam-\(id)" }
+-            return nil
++            // fix28: one source of truth, so the automatic folder cover's key matches too.
++            return LibraryCoverCache.Source.entry(entry)?.key
+         }
+     }
+ 
