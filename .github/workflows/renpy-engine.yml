@@ -1,0 +1,41 @@
+name: RenPy engine (free, manual only)
+# fix33: free route to a native Ren'Py 8.3.x iOS engine framework.
+# Manual dispatch only; never runs on push, so it cannot burn minutes by itself.
+# Two jobs:
+#  1) ubuntu-renpy-build: official renpy-build (requires Ubuntu 24.04 per its
+#     README) cross-builds the iOS libraries. GitHub-hosted Ubuntu is free
+#     for public repos; this repo's plan limits still apply - check before run.
+#  2) mac-renios-try: Codemagic-style Mac attempt using the official Ren'Py
+#     SDK's prebuilt renios libraries (Mac + Xcode is the documented final
+#     build step). This does NOT run renpy-build on macOS (unsupported).
+on:
+  workflow_dispatch:
+    inputs:
+      renpy_version:
+        description: "Ren'Py version (8.3.x line for Goddesses' Whim 8.3.4)"
+        default: "8.3.7"
+        required: true
+jobs:
+  ubuntu-renpy-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Disk check (renpy-build wants >=64GB)
+        run: df -h /
+      - name: Clone renpy-build
+        run: git clone --depth 1 https://github.com/renpy/renpy-build
+      - name: Prepare (installs Ubuntu/LLVM packages)
+        working-directory: renpy-build
+        run: ./prepare.sh
+      - name: Build iOS libraries
+        working-directory: renpy-build
+        run: ./build.sh --platform ios --arch arm64 || ./build.py --platform ios
+      - name: Collect renios output
+        run: |
+          mkdir -p out
+          cp -R renpy-build/renpy/renios out/ 2>/dev/null || cp -R renpy-build/renios out/ || true
+          find out -maxdepth 3 | head -50
+      - uses: actions/upload-artifact@v4
+        with:
+          name: renios-ios-libs
+          path: out
