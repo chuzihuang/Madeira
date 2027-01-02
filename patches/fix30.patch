@@ -1,0 +1,147 @@
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 95dfd6a..f00230d 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -2212,6 +2212,10 @@ final class LibraryModel: ObservableObject {
+                 exitWaitLogged = true
+                 fputs("[exit] game process gone but wineserver still running (sawProcess=\(sawProcess)); staying in session\n", stderr)
+             }
++            // fix30: game gone, only wineserver/explorer lingers: keep
++            // asking the desktop to close (every ~5 s of polls) instead
++            // of waiting forever for the force-close offer.
++            if exitPollCount % 10 == 0 { winios_close_desktop() }
+         }
+         // Never fake-return to the library while the game still runs:
+         // that left sound playing and "A session is already running"
+@@ -2327,9 +2331,13 @@ final class LibraryModel: ObservableObject {
+         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+             winios_post_key(0x73, 0); winios_post_key(0x12, 0)
+         }
++        // fix30: Alt+F4 alone left games running (ignored / never
++        // focused). WM_CLOSE to the main window is the window-X close;
++        // the game can still save or show its exit dialog.
++        winios_close_game()
+         sessionMessage = L("Close requested. Confirm any in-game exit dialog.")
+         menu = false
+-        fputs("[frontend] graceful close requested\n", stderr)
++        fputs("[frontend] graceful close requested (Alt+F4 + WM_CLOSE)\n", stderr)
+     }
+     /// Close the game and return to the library without exiting Madeira:
+     /// ask the desktop to close, then poll() finishes the session (and
+@@ -2350,6 +2358,7 @@ final class LibraryModel: ObservableObject {
+         winios_post_key(0x12, 1); winios_post_key(0x73, 1)
+         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+             winios_post_key(0x73, 0); winios_post_key(0x12, 0)
++            winios_close_game()
+             winios_close_desktop()
+         }
+         // fix12: no auto-Enter, no timed exit(0); manual Close Madeira only.
+@@ -2363,6 +2372,7 @@ final class LibraryModel: ObservableObject {
+             winios_post_key(0x12, 1); winios_post_key(0x73, 1)
+             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                 winios_post_key(0x73, 0); winios_post_key(0x12, 0)
++                winios_close_game()
+                 winios_close_desktop()
+             }
+         }
+diff --git a/app/Madeira/Winios/Winios.h b/app/Madeira/Winios/Winios.h
+index 6b97080..273db0f 100644
+--- a/app/Madeira/Winios/Winios.h
++++ b/app/Madeira/Winios/Winios.h
+@@ -84,6 +84,10 @@ void winios_note_game_metal_hwnd(void *hwnd);
+ void winios_session_reset(void);
+ /* Ends a Dock session: explorer's desktop is asked to close (its own thread posts WM_CLOSE). */
+ void winios_close_desktop(void);
++/* fix30: ask the game's main window to close (WM_CLOSE, posted by its own
++ * thread from its event pump). Stronger than Alt+F4, which a fullscreen
++ * game may ignore; the game can still save / confirm. */
++void winios_close_game(void);
+ int winios_desktop_point_from_window(double wx, double wy, int *px, int *py);
+ /* Main thread: the client rectangle shown by the direct-mode Metal layer.
+  * Returns 0 in desktop mode, for launcher dialogs, or before a valid frame. */
+diff --git a/app/Madeira/Winios/Winios.m b/app/Madeira/Winios/Winios.m
+index c289c20..9e530a9 100644
+--- a/app/Madeira/Winios/Winios.m
++++ b/app/Madeira/Winios/Winios.m
+@@ -534,6 +534,7 @@ extern int winios_drv_process_image(unsigned int pid, char *out, unsigned int si
+ extern int winios_drv_post_restore(HWND hwnd);
+ extern int winios_drv_foreground_if_owner(HWND hwnd);
+ extern int winios_drv_close_desktop_if_owner(void);
++extern int winios_drv_close_main_if_owner(void);
+ 
+ /* winios_close_desktop: the app asks explorer's desktop to close (a Dock
+  * session whose game and Steam have ended); the desktop's own thread does it
+@@ -541,6 +542,12 @@ extern int winios_drv_close_desktop_if_owner(void);
+ static atomic_int g_close_desktop;
+ void winios_close_desktop(void) { atomic_store(&g_close_desktop, 1); }
+ 
++/* fix30: same pattern for the game itself. The flag stays up until some
++ * wine thread that owns the game's main window posts WM_CLOSE; other
++ * threads (explorer, helpers) leave it pending. */
++static atomic_int g_close_game;
++void winios_close_game(void) { atomic_store(&g_close_game, 1); }
++
+ /* A game's main window can be shown minimized the first time it is shown
+  * (ShowWindow cmd 2, parked at -32000,-32000). On Windows the taskbar brings
+  * it back; Madeira has no taskbar, so the starting screen waited for a window
+@@ -1026,6 +1033,14 @@ BOOL winios_pProcessEvents(DWORD mask) {
+             fflush(stderr);
+         }
+     }
++    if (atomic_load_explicit(&g_close_game, memory_order_relaxed)) {
++        int r = winios_drv_close_main_if_owner();
++        int expected = 1;
++        if (r && atomic_compare_exchange_strong(&g_close_game, &expected, 0)) {
++            fprintf(stderr, "[winios] game close posted=%d (WM_CLOSE to main window)\n", r);
++            fflush(stderr);
++        }
++    }
+     if (atomic_load_explicit(&g_close_desktop, memory_order_relaxed)) {
+         int r = winios_drv_close_desktop_if_owner();
+         int expected = 1;
+@@ -1369,6 +1384,7 @@ void winios_note_game_metal_hwnd(void *hwnd) {
+ void winios_session_reset(void) {
+     atomic_store(&g_size_game_hwnd, 0);
+     atomic_store(&g_close_desktop, 0);
++    atomic_store(&g_close_game, 0);
+     winios_swapchain_hwnds_reset();   /* [swap-win]: HWND values of the last session mean nothing now */
+     dispatch_async(dispatch_get_main_queue(), ^{
+         g_game_input_key = nil;
+diff --git a/build/win32u-unix/driver_ios.c b/build/win32u-unix/driver_ios.c
+index ea6e3bb..239cd2d 100644
+--- a/build/win32u-unix/driver_ios.c
++++ b/build/win32u-unix/driver_ios.c
+@@ -3201,6 +3201,33 @@ static HWND ios_main_window( DWORD pid )
+     return best;
+ }
+ 
++/* fix30: close the game, not just Alt+F4. Alt+F4 is a keystroke the game
++ * may never see (no foreground/focus) or may ignore (Unity fullscreen);
++ * WM_CLOSE to its main window is what clicking the window's X sends, and
++ * the game can still save / show its exit dialog. Only the window's own
++ * thread posts it, from its event pump. Never explorer/desktop: ending
++ * the session is winios_drv_close_desktop_if_owner's job, after the game
++ * is gone. Returns 0 on another thread / no main window, 1 when posted,
++ * -1 on failure. */
++int winios_drv_close_main_if_owner( void )
++{
++    DWORD pid = GetCurrentProcessId();
++    HWND hwnd = ios_main_window( pid );
++    char image[MAX_PATH];
++    const char *base_name;
++    if (!hwnd || hwnd == get_desktop_window()) return 0;
++    if (get_window_thread( hwnd, NULL ) != GetCurrentThreadId()) return 0;
++    if (winios_drv_process_image( pid, image, sizeof(image) ))
++    {
++        base_name = strrchr( image, '\\' );
++        base_name = base_name ? base_name + 1 : image;
++        if (!strcmp( base_name, "explorer.exe" )) return 0;
++    }
++    if (!NtUserPostMessage( hwnd, WM_CLOSE, 0, 0 )) return -1;
++    dprintf( 2, "[exit] WM_CLOSE posted to main window %p pid %04x\n", hwnd, (unsigned)pid );
++    return 1;
++}
++
+ /* iOS-Madeira: NOBODY IN FRONT (opt-in, MADEIRA_INPUT_FOREGROUND=1). A D3D12
+  * title showed its window through
+  * style changes and SetWindowPos with SWP_NOACTIVATE only, and it reads no
