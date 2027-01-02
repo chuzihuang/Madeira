@@ -1,145 +1,285 @@
 diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
-index 95dfd6a..f00230d 100644
 --- a/app/Madeira/Library.swift
 +++ b/app/Madeira/Library.swift
-@@ -2212,6 +2212,10 @@ final class LibraryModel: ObservableObject {
-                 exitWaitLogged = true
-                 fputs("[exit] game process gone but wineserver still running (sawProcess=\(sawProcess)); staying in session\n", stderr)
+@@ -1367,6 +1367,7 @@
+     var blocksGameplayTouch: Bool { preparing != nil || (current != nil && (menu || launching)) }
+     private var timer: Timer?
+     private var sawProcess = false
++    private var serverOnlyPolls = 0
+     /// fix27 exit diagnostics (GPT review): read-only state for the
+     /// Session menu panel + [exit-diag] log lines, so a failed exit
+     /// shows which link broke (game / wineserver / poll / finish)
+@@ -2126,6 +2127,7 @@
+         launchDismissLogged = false
+         DockStartScreen.shared.begin(dock, at: launchStarted)
+         sawProcess = false; launchTaskFinished = false; launchFailurePending = false; exitPhase = "running"; exitWaitLogged = false
++        serverOnlyPolls = 0
+         exitPollCount = 0; exitFinishCalled = false; exitFinishSucceeded = false; exitFinishRefused = "-"; exitDiagLastTuple = ""
+         exitDiagGameAlive = false; exitDiagServerAlive = false
+         timer?.invalidate()
+@@ -2187,6 +2189,7 @@
+                 fputs("[exit-diag] \(exitDiagText())\n", stderr)
              }
-+            // fix30: game gone, only wineserver/explorer lingers: keep
-+            // asking the desktop to close (every ~5 s of polls) instead
-+            // of waiting forever for the force-close offer.
-+            if exitPollCount % 10 == 0 { winios_close_desktop() }
+         }
++        if gameAlive || !serverAlive { serverOnlyPolls = 0 }
+         if gameAlive {
+             if sessionMessage == "Starting…" { sessionMessage = "" }
+         } else if !serverAlive && (sawProcess || launchTaskFinished) {
+@@ -2204,13 +2207,27 @@
+                 fputs("[exit] process and wineserver confirmed gone; returning to library\n", stderr)
+             }
+             finish()
+-        } else if serverAlive
+-                    && (exitPhase == "close-requested" || exitPhase == "timeout-still-running") {
+-            // sawProcess=false does not skip this: a wineserver left by a
+-            // half-started session still blocks the library return.
+-            if !exitWaitLogged {
+-                exitWaitLogged = true
+-                fputs("[exit] game process gone but wineserver still running (sawProcess=\(sawProcess)); staying in session\n", stderr)
++        } else if serverAlive, current != nil, (sawProcess || launchTaskFinished) {
++            // A launcher may hand off to a child. Let startup and Dock finish
++            // their own work. The existing finish() guards still decide return.
++            let asked = exitPhase == "close-requested" || exitPhase == "timeout-still-running"
++            let natural = sawProcess && launchTaskFinished && !launching
++                && !DockStartScreen.shared.active && exitPhase == "running"
++            if asked || natural {
++                serverOnlyPolls += 1
++                if !exitWaitLogged {
++                    exitWaitLogged = true
++                    fputs("[exit] Wine main ended, server remains (requested=\(asked))\n", stderr)
++                }
++                // Three consecutive server-only samples, then every five seconds.
++                if serverOnlyPolls >= 3 && (serverOnlyPolls - 3) % 10 == 0 {
++                    if winios_close_idle_desktop() != 0 {
++                        if quitRequestedAt == nil { quitRequestedAt = Date() }
++                        fputs("[exit] idle desktop close requested\n", stderr)
++                    }
++                }
++            } else {
++                serverOnlyPolls = 0
+             }
          }
          // Never fake-return to the library while the game still runs:
-         // that left sound playing and "A session is already running"
-@@ -2327,9 +2331,13 @@ final class LibraryModel: ObservableObject {
-         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-             winios_post_key(0x73, 0); winios_post_key(0x12, 0)
-         }
-+        // fix30: Alt+F4 alone left games running (ignored / never
-+        // focused). WM_CLOSE to the main window is the window-X close;
-+        // the game can still save or show its exit dialog.
-+        winios_close_game()
-         sessionMessage = L("Close requested. Confirm any in-game exit dialog.")
-         menu = false
--        fputs("[frontend] graceful close requested\n", stderr)
-+        fputs("[frontend] graceful close requested (Alt+F4 + WM_CLOSE)\n", stderr)
-     }
-     /// Close the game and return to the library without exiting Madeira:
-     /// ask the desktop to close, then poll() finishes the session (and
-@@ -2350,6 +2358,7 @@ final class LibraryModel: ObservableObject {
+@@ -2321,21 +2338,24 @@
+         exitPhase = "close-requested"
+         quitRequested = true
+         if quitRequestedAt == nil { quitRequestedAt = Date() }
+-        // Ask the application to close (Alt+F4) through the normal input queue,
+-        // so it can save; the surface stays up until the native session ends.
++        requestGameWindowClose()
++        sessionMessage = L("Close requested. Confirm any in-game exit dialog.")
++        menu = false
++        fputs("[frontend] graceful close requested\n", stderr)
++    }
++    // Choose one route per user action. Never dismiss a confirmation
++    // with a second, delayed Alt+F4 or close the desktop behind the game.
++    private func requestGameWindowClose() {
++        guard current != nil, wine_process_is_running() != 0 else { return }
++        let result = winios_close_game()
++        guard result == 0 else { return }
++        fputs("[exit] no direct game HWND, using Alt+F4\n", stderr)
          winios_post_key(0x12, 1); winios_post_key(0x73, 1)
          DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
              winios_post_key(0x73, 0); winios_post_key(0x12, 0)
-+            winios_close_game()
-             winios_close_desktop()
          }
-         // fix12: no auto-Enter, no timed exit(0); manual Close Madeira only.
-@@ -2363,6 +2372,7 @@ final class LibraryModel: ObservableObject {
-             winios_post_key(0x12, 1); winios_post_key(0x73, 1)
-             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                 winios_post_key(0x73, 0); winios_post_key(0x12, 0)
-+                winios_close_game()
-                 winios_close_desktop()
-             }
-         }
+-        sessionMessage = L("Close requested. Confirm any in-game exit dialog.")
+-        menu = false
+-        fputs("[frontend] graceful close requested\n", stderr)
+     }
+-    /// Close the game and return to the library without exiting Madeira:
+-    /// ask the desktop to close, then poll() finishes the session (and
+-    /// forces the return after 5 s even if wineserver lingers; the next
+-    /// launch then asks for an app restart, as one session per run is
+-    /// already the rule).
++    /// Save the current profile. Only poll()/finish() may return to the library.
+     func closeGameToLibrary() {
+         // NOT launchTaskFinished: see requestQuit (startup may still be in flight).
+         exitWaitLogged = false
+@@ -2346,26 +2366,7 @@
+         UserDefaults.standard.synchronize()
+         quitRequested = true
+         quitRequestedAt = Date()
+-        // Alt+F4 first (the game itself must exit), then close desktop.
+-        winios_post_key(0x12, 1); winios_post_key(0x73, 1)
+-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+-            winios_post_key(0x73, 0); winios_post_key(0x12, 0)
+-            winios_close_desktop()
+-        }
+-        // fix12: no auto-Enter, no timed exit(0); manual Close Madeira only.
+-        // fix10 escalation: still running after 6 s -> Alt+F4 + close
+-        // desktop again. Never fake-return; poll()/finish() returns to
+-        // the library only once process and wineserver are gone, else
+-        // the menu offers Close Madeira (saves, then exits the app).
+-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+-            guard let self, self.current != nil, self.quitRequested,
+-                  wine_process_is_running() != 0 || wineserver_is_running() != 0 else { return }
+-            winios_post_key(0x12, 1); winios_post_key(0x73, 1)
+-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+-                winios_post_key(0x73, 0); winios_post_key(0x12, 0)
+-                winios_close_desktop()
+-            }
+-        }
++        requestGameWindowClose()
+         sessionMessage = L("Closing the game…")
+         menu = false
+         fputs("[frontend] close game to library requested\n", stderr)
 diff --git a/app/Madeira/Winios/Winios.h b/app/Madeira/Winios/Winios.h
-index 6b97080..273db0f 100644
 --- a/app/Madeira/Winios/Winios.h
 +++ b/app/Madeira/Winios/Winios.h
-@@ -84,6 +84,10 @@ void winios_note_game_metal_hwnd(void *hwnd);
+@@ -84,6 +84,10 @@
  void winios_session_reset(void);
  /* Ends a Dock session: explorer's desktop is asked to close (its own thread posts WM_CLOSE). */
  void winios_close_desktop(void);
-+/* fix30: ask the game's main window to close (WM_CLOSE, posted by its own
-+ * thread from its event pump). Stronger than Alt+F4, which a fullscreen
-+ * game may ignore; the game can still save / confirm. */
-+void winios_close_game(void);
++/* Main thread. 1 queued, 0 no direct window, -1 dialog or pending. */
++int winios_close_game(void);
++/* Called after the Wine main process has stopped. Skip live game children. */
++int winios_close_idle_desktop(void);
  int winios_desktop_point_from_window(double wx, double wy, int *px, int *py);
  /* Main thread: the client rectangle shown by the direct-mode Metal layer.
   * Returns 0 in desktop mode, for launcher dialogs, or before a valid frame. */
 diff --git a/app/Madeira/Winios/Winios.m b/app/Madeira/Winios/Winios.m
-index c289c20..9e530a9 100644
 --- a/app/Madeira/Winios/Winios.m
 +++ b/app/Madeira/Winios/Winios.m
-@@ -534,6 +534,7 @@ extern int winios_drv_process_image(unsigned int pid, char *out, unsigned int si
+@@ -534,6 +534,9 @@
  extern int winios_drv_post_restore(HWND hwnd);
  extern int winios_drv_foreground_if_owner(HWND hwnd);
  extern int winios_drv_close_desktop_if_owner(void);
-+extern int winios_drv_close_main_if_owner(void);
++extern HWND winios_drv_close_root_if_owner(HWND target);
++extern int winios_drv_post_game_close(HWND root);
++extern int madeira_live_user_processes(char *buf, int len);
  
  /* winios_close_desktop: the app asks explorer's desktop to close (a Dock
   * session whose game and Steam have ended); the desktop's own thread does it
-@@ -541,6 +542,12 @@ extern int winios_drv_close_desktop_if_owner(void);
+@@ -541,6 +544,21 @@
  static atomic_int g_close_desktop;
  void winios_close_desktop(void) { atomic_store(&g_close_desktop, 1); }
  
-+/* fix30: same pattern for the game itself. The flag stays up until some
-+ * wine thread that owns the game's main window posts WM_CLOSE; other
-+ * threads (explorer, helpers) leave it pending. */
-+static atomic_int g_close_game;
-+void winios_close_game(void) { atomic_store(&g_close_game, 1); }
++/* A ticket belongs to one main-thread request. Low bits 1..3 count
++ * remaining attempts, 4 means claimed and 0 (whole word) means idle. */
++static _Atomic(uint64_t) g_close_ticket;
++static _Atomic(uintptr_t) g_close_target;
++
++int winios_close_idle_desktop(void) {
++    char names[256] = {0};
++    if (madeira_live_user_processes(names, sizeof(names)) != 0) {
++        fprintf(stderr, "[exit] skipping desktop close, child still active: %s\n", names);
++        return 0;
++    }
++    winios_close_desktop();
++    return 1;
++}
 +
  /* A game's main window can be shown minimized the first time it is shown
   * (ShowWindow cmd 2, parked at -32000,-32000). On Windows the taskbar brings
   * it back; Madeira has no taskbar, so the starting screen waited for a window
-@@ -1026,6 +1033,14 @@ BOOL winios_pProcessEvents(DWORD mask) {
+@@ -1026,6 +1044,27 @@
              fflush(stderr);
          }
      }
-+    if (atomic_load_explicit(&g_close_game, memory_order_relaxed)) {
-+        int r = winios_drv_close_main_if_owner();
-+        int expected = 1;
-+        if (r && atomic_compare_exchange_strong(&g_close_game, &expected, 0)) {
-+            fprintf(stderr, "[winios] game close posted=%d (WM_CLOSE to main window)\n", r);
-+            fflush(stderr);
++    uint64_t ticket = atomic_load(&g_close_ticket);
++    if (ticket && (ticket & 7) <= 3) {
++        HWND target = (HWND)atomic_load(&g_close_target);
++        HWND root = winios_drv_close_root_if_owner(target);
++        uint64_t busy = (ticket & ~(uint64_t)7) | 4;
++        uint64_t expected = ticket;
++        if (root && atomic_compare_exchange_strong(&g_close_ticket, &expected, busy)) {
++            int result = winios_drv_post_game_close(root);
++            fprintf(stderr, "[exit] WM_CLOSE hwnd=%p result=%d attemptsLeft=%u\n",
++                    root, result, result == -1 ? (unsigned)((ticket & 7) - 1) : 0u);
++            if (result == -1 && (ticket & 7) > 1) {
++                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
++                               dispatch_get_main_queue(), ^{
++                    uint64_t old = busy;
++                    atomic_compare_exchange_strong(&g_close_ticket, &old, ticket - 1);
++                });
++            } else {
++                atomic_compare_exchange_strong(&g_close_ticket, &busy, 0);
++            }
 +        }
 +    }
      if (atomic_load_explicit(&g_close_desktop, memory_order_relaxed)) {
          int r = winios_drv_close_desktop_if_owner();
          int expected = 1;
-@@ -1369,6 +1384,7 @@ void winios_note_game_metal_hwnd(void *hwnd) {
+@@ -1369,6 +1408,8 @@
  void winios_session_reset(void) {
      atomic_store(&g_size_game_hwnd, 0);
      atomic_store(&g_close_desktop, 0);
-+    atomic_store(&g_close_game, 0);
++    atomic_store(&g_close_ticket, 0);
++    atomic_store(&g_close_target, 0);
      winios_swapchain_hwnds_reset();   /* [swap-win]: HWND values of the last session mean nothing now */
      dispatch_async(dispatch_get_main_queue(), ^{
          g_game_input_key = nil;
+@@ -2654,6 +2695,31 @@
+     return NO;
+ }
+ 
++int winios_close_game(void) {
++    static uint64_t serial;  /* main queue only */
++    if (atomic_load(&g_close_ticket)) return -1;
++    if (winios_desktop_session()) return 0;
++    if (winios_game_dialog_visible()) {
++        fputs("[exit] dialog visible, waiting for user\n", stderr);
++        return -1;
++    }
++    if (!g_game_input_key || g_game_input_hidden) return 0;
++    uint64_t generation = (serial += 8);
++    atomic_store(&g_close_target, (uintptr_t)g_game_input_key.unsignedLongLongValue);
++    atomic_store(&g_close_ticket, generation | 3);
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
++                   dispatch_get_main_queue(), ^{
++        uint64_t old = atomic_load(&g_close_ticket);
++        while ((old & ~(uint64_t)7) == generation) {
++            if (atomic_compare_exchange_strong(&g_close_ticket, &old, 0)) {
++                fputs("[exit] game close request expired\n", stderr);
++                break;
++            }
++        }
++    });
++    return 1;
++}
++
+ /* Main thread. The fullscreen Metal layer can show a swapchain whose HWND
+  * has a smaller client area than the virtual monitor. Input and the cursor
+  * must use that client area's screen coordinates, not the backbuffer size.
 diff --git a/build/win32u-unix/driver_ios.c b/build/win32u-unix/driver_ios.c
-index ea6e3bb..239cd2d 100644
 --- a/build/win32u-unix/driver_ios.c
 +++ b/build/win32u-unix/driver_ios.c
-@@ -3201,6 +3201,33 @@ static HWND ios_main_window( DWORD pid )
+@@ -25,6 +25,7 @@
+ 
+ #include <assert.h>
+ #include <pthread.h>
++#include <string.h>
+ 
+ #include "ntstatus.h"
+ #include "ntgdi_private.h"
+@@ -3201,6 +3202,32 @@
      return best;
  }
  
-+/* fix30: close the game, not just Alt+F4. Alt+F4 is a keystroke the game
-+ * may never see (no foreground/focus) or may ignore (Unity fullscreen);
-+ * WM_CLOSE to its main window is what clicking the window's X sends, and
-+ * the game can still save / show its exit dialog. Only the window's own
-+ * thread posts it, from its event pump. Never explorer/desktop: ending
-+ * the session is winios_drv_close_desktop_if_owner's job, after the game
-+ * is gone. Returns 0 on another thread / no main window, 1 when posted,
-+ * -1 on failure. */
-+int winios_drv_close_main_if_owner( void )
++/* Resolve the actual presenting HWND. Never select the first process
++ * that happens to run its event pump. This code runs on Wine threads. */
++HWND winios_drv_close_root_if_owner( HWND target )
 +{
-+    DWORD pid = GetCurrentProcessId();
-+    HWND hwnd = ios_main_window( pid );
++    DWORD pid = 0, root_pid = 0;
++    HWND root;
++    if (!target || !get_window_thread( target, &pid ) || pid != GetCurrentProcessId()) return 0;
++    root = NtUserGetAncestor( target, GA_ROOT );
++    if (!root || root == get_desktop_window()) return 0;
++    if (get_window_thread( root, &root_pid ) != GetCurrentThreadId() || root_pid != pid) return 0;
++    return root;
++}
++
++/* 1 queued, -1 transient posting failure, -2 no longer a safe target. */
++int winios_drv_post_game_close( HWND root )
++{
 +    char image[MAX_PATH];
-+    const char *base_name;
-+    if (!hwnd || hwnd == get_desktop_window()) return 0;
-+    if (get_window_thread( hwnd, NULL ) != GetCurrentThreadId()) return 0;
-+    if (winios_drv_process_image( pid, image, sizeof(image) ))
-+    {
-+        base_name = strrchr( image, '\\' );
-+        base_name = base_name ? base_name + 1 : image;
-+        if (!strcmp( base_name, "explorer.exe" )) return 0;
-+    }
-+    if (!NtUserPostMessage( hwnd, WM_CLOSE, 0, 0 )) return -1;
-+    dprintf( 2, "[exit] WM_CLOSE posted to main window %p pid %04x\n", hwnd, (unsigned)pid );
-+    return 1;
++    const char *base;
++    DWORD pid = GetCurrentProcessId();
++    if (!is_window_visible( root ) || (get_window_long( root, GWL_STYLE ) & WS_DISABLED)) return -2;
++    if (!winios_drv_process_image( pid, image, sizeof(image) )) return -2;
++    base = strrchr( image, '\\' );
++    if (!strcmp( base ? base + 1 : image, "explorer.exe" )) return -2;
++    return NtUserPostMessage( root, WM_CLOSE, 0, 0 ) ? 1 : -1;
 +}
 +
  /* iOS-Madeira: NOBODY IN FRONT (opt-in, MADEIRA_INPUT_FOREGROUND=1). A D3D12
