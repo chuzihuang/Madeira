@@ -1,0 +1,90 @@
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index 5f1a7d6..024f698 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -1050,6 +1050,12 @@ struct LibraryEntry: Codable, Identifiable {
+     /// Runs on the launch worker, before the JIT pool is taken.
+     func applyEnvironment() {
+         configureLaunch()
++        // fix33: diagnostics off by default (log volume costs startup time and
++        // heat). madeira.cfg or this game's config lines still win: cfg is
++        // checked here, game config is applied below.
++        for key in ["MADEIRA_DEVICE_STATS", "MADEIRA_SESSION_DIAGNOSTICS", "MADEIRA_SRV_LOG_ALL"] {
++            if MadeiraConfig.get("env.\(key)") == nil { setenv(key, "0", 1) }
++        }
+         // MADEIRA_ARGS now holds an Epic game's sign-in code; nothing else needs it.
+         Self.setTransientArguments(nil, for: id)
+         // x87: exported only when chosen. Automatic leaves FEX's own default (reduced
+@@ -4194,6 +4200,10 @@ struct LibraryView: View {
+     @State private var settingsSheet: SettingsSheet?
+     @State private var settingsRefresh = 0
+     @AppStorage("madeiraLibraryLayout") private var layout = "cards"
++    /// fix33: prewarm JIT when the library appears (off by default: the pool
++    /// holds ~896 MB and enabling JIT early costs battery even if no game starts).
++    @AppStorage("madeiraJITPrewarm") private var jitPrewarm = false
++    @State private var jitPrewarmDone = false
+     /// The new grid (LibraryGridPage.swift): off by default, and its stored size (a position on the levels).
+     @AppStorage(LibraryGridArm.key) private var zoomableGrid = false
+     @AppStorage(GridZoomHapticPlayer.key) private var zoomHaptics = true
+@@ -4283,6 +4293,12 @@ struct LibraryView: View {
+         .modifier(GameSetupInboxPresenter())
+         .fullScreenCover(isPresented: $onboarding.presented) { OnboardingView() }
+         .onAppear {
++            // fix33: optional JIT prewarm, once per library appearance cycle.
++            if jitPrewarm, !jitPrewarmDone, !jitState.enabled {
++                jitPrewarmDone = true
++                LogStore.shared.log("[jit-prewarm] enabling JIT on library appear")
++                enableJIT()
++            }
+             // An ended desktop session's surface never stays over the library.
+             EndedSessionSurface.install(); EndedSessionSurface.hide(reason: "library-appeared")
+             // First-run setup opens once on a new install.
+@@ -4387,6 +4403,8 @@ struct LibraryView: View {
+             if settingsShow("diagnostics", "extended logging", "logging", "log", "help", "Claude") {
+                 Section {
+                     Toggle("Extended logging", isOn: $input.diagnostics)
++                    // fix33: off by default (battery + 896 MB pool); saves ~3 s at Play.
++                    Toggle("Prewarm JIT in library", isOn: $jitPrewarm)
+                     // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.
+                     ClaudeHelpButton(entry: nil)
+                 } header: { Text("Diagnostics") } footer: {
+diff --git a/app/Madeira/WineProcessBridge.m b/app/Madeira/WineProcessBridge.m
+index 889241a..5d58e39 100644
+--- a/app/Madeira/WineProcessBridge.m
++++ b/app/Madeira/WineProcessBridge.m
+@@ -2119,13 +2119,28 @@ static void *wine_process_thread(void *arg) {
+ 
+             NSArray *dlls = [fm contentsOfDirectoryAtPath:dllSource error:nil];
+             int linked = 0;
+-            for (NSString *dll in dlls) {
+-                NSString *src = [dllSource stringByAppendingPathComponent:dll];
+-                NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
+-                // Remove stale symlinks and re-create (bundle path changes on reinstall)
+-                [fm removeItemAtPath:dst error:nil];
+-                if ([fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil])
+-                    linked++;
++            // fix33: version stamp skips re-linking ~421 DLLs every launch.
++            // Stamp covers bundle path (changes on reinstall), arch set and
++            // count; any mismatch or a missing first link re-links as before.
++            NSString *stampPath = [sys32Dir stringByAppendingPathComponent:@".madeira-dll-stamp"];
++            NSString *stamp = [NSString stringWithFormat:@"%@|%s|%lu", bundlePath, bundle_subdir, (unsigned long)dlls.count];
++            NSString *oldStamp = [NSString stringWithContentsOfFile:stampPath encoding:NSUTF8StringEncoding error:nil];
++            BOOL stampHit = [oldStamp isEqualToString:stamp] && dlls.count > 0 &&
++                [fm fileExistsAtPath:[sys32Dir stringByAppendingPathComponent:dlls.firstObject]];
++            if (stampHit) {
++                linked = (int)dlls.count;
++                dprintf(STDERR_FILENO, "[WineProc] DLL symlink stamp hit, skipped re-link (%d DLLs)\n", linked);
++            } else {
++                for (NSString *dll in dlls) {
++                    NSString *src = [dllSource stringByAppendingPathComponent:dll];
++                    NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
++                    // Remove stale symlinks and re-create (bundle path changes on reinstall)
++                    [fm removeItemAtPath:dst error:nil];
++                    if ([fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil])
++                        linked++;
++                }
++                if (linked == (int)dlls.count)
++                    [stamp writeToFile:stampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+             }
+             LOG("Symlinked %d DLLs from %{public}s to %{public}s", linked, bundle_subdir, sys32Dir.UTF8String);
+             dprintf(STDERR_FILENO, "[WineProc] Symlinked %d DLLs from %s -> sys32\n", linked, bundle_subdir);
