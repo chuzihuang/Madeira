@@ -1,0 +1,340 @@
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index f993397..2a791bc 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -574,6 +574,39 @@ struct LibraryEntry: Codable, Identifiable {
+         }
+         return false
+     }
++    /// fix38: SiglusEngine detection skeleton (identify + log only,
++    /// no native runner; nativeRoute falls back to Wine). Gold pair
++    /// is Scene.pck + Gameexe.dat in one folder (both fixed names);
++    /// localized builds rename to SceneZH.pck / GameexeZH.dat, and
++    /// some packs nest data under StartData/GameData beside a
++    /// renamed launcher, so those roots are checked too.
++    /// Gameexe.ini is RealLive, never Siglus evidence on its own.
++    var isSiglusGame: Bool {
++        guard let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return false }
++        if url.lastPathComponent.lowercased() == "siglusengine.exe" { return true }
++        let fm = FileManager.default
++        let bases = [url.deletingLastPathComponent(),
++                     url.deletingLastPathComponent().deletingLastPathComponent()]
++        var roots = bases
++        for base in bases {
++            roots.append(base.appendingPathComponent("StartData/GameData"))
++            roots.append(base.appendingPathComponent("GameData"))
++        }
++        for root in roots {
++            let lower = Set(((try? fm.contentsOfDirectory(atPath: root.path)) ?? [])
++                .map { $0.lowercased() })
++            let scene = lower.contains {
++                $0.hasPrefix("scene") && $0.hasSuffix(".pck") && $0.count <= 11
++            }
++            let gameexe = lower.contains {
++                $0.hasPrefix("gameexe") && $0.hasSuffix(".dat") && $0.count <= 13
++            }
++            let exe = lower.contains("siglusengine.exe")
++            if (scene && gameexe) || (exe && (scene || gameexe))
++                || ((scene || gameexe) && lower.contains("g00")) { return true }
++        }
++        return false
++    }
+     /// fix32/fix34: native-engine routing skeleton (Ren'Py + mkxp).
+     /// The engines are prebuilt frameworks (RenPyEngine.framework
+     /// from the official Ren'Py 8.3.7 renios archive;
+@@ -597,6 +630,8 @@ struct LibraryEntry: Codable, Identifiable {
+         case "rpg-xp", "rpg-vx", "rpg-vxace", "rpg-xp-vx":
+             if (config ?? "").contains("MADEIRA_MKXP_NATIVE = 0") { return "wine-optout" }
+             framework = "MkxpEngine.framework"
++        case "siglus":
++            return "wine-no-engine"
+         default:
+             return "wine"
+         }
+@@ -613,6 +648,7 @@ struct LibraryEntry: Codable, Identifiable {
+     var engineKind: String {
+         if isRenPyGame { return "renpy" }
+         if isTyranoGame { return "tyrano" }
++        if isSiglusGame { return "siglus" }
+         if isUnityGame { return "unity" }
+         guard let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return "unknown" }
+         let fm = FileManager.default
+@@ -5037,6 +5073,8 @@ struct ExecutableBrowser: View {
+     @Environment(\.dismiss) private var dismiss
+     @State private var files: [URL] = []
+     @State private var error: String?
++    /// fix37: direct-link download sheet, offered at the drive_c root only.
++    @State private var download = false
+     var body: some View {
+         List {
+             if let error { Text(error).foregroundStyle(.red) }
+@@ -5051,7 +5089,15 @@ struct ExecutableBrowser: View {
+             }
+             if files.isEmpty && error == nil { Text("No executables here. Copy files into Madeira/wine/drive_c using Files.").foregroundStyle(.secondary) }
+         }.navigationTitle(folder.lastPathComponent)
+-        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
++        .toolbar {
++            ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
++            if folder.standardizedFileURL == LibraryModel.drive.standardizedFileURL {
++                ToolbarItem(placement: .primaryAction) {
++                    Button { download = true } label: { Label("下载游戏", systemImage: "arrow.down.circle") }
++                }
++            }
++        }
++        .sheet(isPresented: $download) { NavigationStack { MadeiraDownloadView() } }
+         .task {
+             do {
+                 // ml1163: .bat and .cmd files are listed too (they run through cmd.exe).
+@@ -5068,6 +5114,252 @@ struct ExecutableBrowser: View {
+     }
+ }
+ 
++/// fix37: download a game from a direct link, unpack it into
++/// drive_c/Madeira Downloads and add it to the library -- the Steam-like
++/// path for sources Madeira has no store integration for. Scope is
++/// deliberately narrow:
++/// - Only a direct http(s) file link the user pastes (zip / 7z / exe).
++///   Search stays on the sites the user already uses (buttons below open
++///   them); Madeira does not scrape them -- they have no public API, and
++///   真红 search is login-gated, so scraping would break and could lock
++///   the user's account.
++/// - Netdisk links (百度 / 夸克 / 迅雷 / UC) are refused with a pointer:
++///   they need a phone-number login and extraction codes, and pulling a
++///   direct link out of them is fragile and against their terms. The
++///   user downloads those in the netdisk app and imports as before.
++/// - Unpacking reuses ItchArchive (zip + 7z, inner archives too). RAR,
++///   split volumes (.001 / .part) and password archives cannot unpack;
++///   the status line says so instead of failing silently.
++/// - The transfer is a plain URLSession download with resume data, held
++///   in the background by BackgroundRun (background-download minutes,
++///   default 60) like the GOG queue. It is not a background URLSession:
++///   if iOS ends Madeira anyway, resume data lets it continue next run.
++final class MadeiraDownloader: NSObject, ObservableObject, URLSessionDownloadDelegate, @unchecked Sendable {
++    static let shared = MadeiraDownloader()
++    @Published var status = ""
++    @Published var progress: Double = 0
++    @Published var busy = false
++    @Published var paused = false
++    private var task: URLSessionDownloadTask?
++    private var session: URLSession?
++    private var resumeData: Data?
++    private var archive: URL?
++    private var gameName = ""
++    private var moved = false
++    private var background: BackgroundRun.Token?
++
++    private static let netdiskHosts = ["pan.baidu.com", "pan.quark.cn", "pan.xunlei.com", "drive.uc.cn", "yun.baidu.com"]
++
++    private func set(_ status: String, busy: Bool? = nil, paused: Bool? = nil, progress: Double? = nil) {
++        DispatchQueue.main.async {
++            self.status = status
++            if let busy { self.busy = busy }
++            if let paused { self.paused = paused }
++            if let progress { self.progress = progress }
++        }
++    }
++
++    static func safeName(_ raw: String) -> String {
++        let cleaned = raw.components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|")).joined(separator: " ")
++            .trimmingCharacters(in: .whitespaces)
++        return cleaned.isEmpty ? "Downloaded Game" : String(cleaned.prefix(80))
++    }
++
++    func start(link: String, name: String) {
++        guard !busy else { return }
++        let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
++              let host = url.host?.lowercased() else {
++            set("链接不对：粘贴完整的下载直链。", busy: false); return
++        }
++        if Self.netdiskHosts.contains(host) {
++            set("这是网盘链接，Madeira 里下不了（要手机号登录）。先在网盘 App 下载，再回来用 + 导入。", busy: false); return
++        }
++        let file = url.lastPathComponent
++        gameName = Self.safeName(name.isEmpty ? (file as NSString).deletingPathExtension : name)
++        let ext = (file as NSString).pathExtension.lowercased()
++        let folder = LibraryModel.documents.appendingPathComponent("madeira-downloads", isDirectory: true)
++        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        archive = folder.appendingPathComponent(UUID().uuidString + (ext.isEmpty ? "" : "." + ext))
++        resumeData = nil; moved = false
++        begin(URLRequest(url: url))
++        set("下载中…", busy: true, paused: false, progress: 0)
++        LogStore.shared.log("[download] start host=\(host) ext=\(ext)")
++    }
++
++    private func begin(_ request: URLRequest?) {
++        let config = URLSessionConfiguration.default
++        config.waitsForConnectivity = true
++        session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
++        if let resumeData { task = session?.downloadTask(withResumeData: resumeData) }
++        else if let request { task = session?.downloadTask(with: request) }
++        task?.resume()
++        Task { @MainActor in
++            background = BackgroundRun.shared.beginTask("game download") { [weak self] in self?.pause() }
++        }
++    }
++
++    func pause() {
++        guard busy, !paused else { return }
++        task?.cancel(byProducingResumeData: { [weak self] data in
++            self?.resumeData = data
++            self?.set("已暂停，可以继续。", paused: true)
++        })
++        endBackground()
++    }
++
++    func resume() {
++        guard busy, paused, resumeData != nil else { return }
++        set("下载中…", paused: false)
++        begin(nil)
++    }
++
++    func cancel() {
++        task?.cancel(); task = nil
++        if let archive { try? FileManager.default.removeItem(at: archive) }
++        resumeData = nil; moved = false
++        endBackground()
++        set("已取消。", busy: false, paused: false, progress: 0)
++    }
++
++    private func endBackground() {
++        Task { @MainActor in
++            if let background { BackgroundRun.shared.endTask(background) }
++            background = nil
++        }
++    }
++
++    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
++                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
++        guard totalBytesExpectedToWrite > 0 else { return }
++        let done = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
++        let mb = Double(totalBytesWritten) / 1_048_576, total = Double(totalBytesExpectedToWrite) / 1_048_576
++        set(String(format: "下载中 %.0f / %.0f MB", mb, total), progress: done)
++    }
++
++    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
++        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
++        guard (200..<300).contains(status), let archive else {
++            set("下载失败（HTTP \(status)）：这个链接可能要登录或已失效。", busy: false); return
++        }
++        try? FileManager.default.removeItem(at: archive)
++        do { try FileManager.default.moveItem(at: location, to: archive); moved = true }
++        catch { set("保存下载文件失败：\(error.localizedDescription)", busy: false) }
++    }
++
++    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
++        if let error {
++            if let data = (error as? URLError)?.downloadTaskResumeData {
++                resumeData = data
++                if !paused { set("下载中断，可以继续。", paused: true) }
++            } else if (error as? URLError)?.code != .cancelled {
++                set("下载失败：\(error.localizedDescription)", busy: false, paused: false)
++                endBackground()
++            }
++            return
++        }
++        guard moved, let archive else { return }
++        set("解压中…", progress: 1)
++        let name = gameName
++        Task.detached(priority: .userInitiated) { [weak self] in
++            self?.unpack(archive, name: name)
++        }
++    }
++
++    /// Unpack into drive_c/Madeira Downloads/<name> and add the game.
++    /// Runs off the main thread; the library save hops back.
++    private func unpack(_ archive: URL, name: String) {
++        let fm = FileManager.default
++        do {
++            let size = (try? fm.attributesOfItem(atPath: archive.path)[.size] as? Int64) ?? 0
++            if let free = try? LibraryModel.documents.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
++                .volumeAvailableCapacityForImportantUsage, size > 0, free < size * 3 {
++                throw LibraryError.message("空间不够：解压大约需要下载文件 3 倍的空间，先删点东西。")
++            }
++            let root = LibraryModel.drive.appendingPathComponent("Madeira Downloads", isDirectory: true)
++            var target = root.appendingPathComponent(name, isDirectory: true)
++            var suffix = 2
++            while fm.fileExists(atPath: target.path) {
++                target = root.appendingPathComponent("\(name) \(suffix)", isDirectory: true); suffix += 1
++            }
++            try fm.createDirectory(at: target, withIntermediateDirectories: true)
++            if try ItchArchive.unpackAny(archive, to: target) != nil {
++                try? fm.removeItem(at: archive)
++                if ItchProgram.find(in: target, title: name) == nil {
++                    let inner = try ItchArchive.unpackInner(in: target)
++                    if inner.rar {
++                        throw LibraryError.message("里面是 RAR 压缩包，Madeira 解不了。文件已放在 Madeira Downloads 文件夹，用别的 App 解压后用 + 导入。")
++                    }
++                }
++            } else if archive.pathExtension.lowercased() == "exe" {
++                try fm.moveItem(at: archive, to: target.appendingPathComponent(name + ".exe"))
++            } else {
++                throw LibraryError.message("这个文件解不了（只支持 zip / 7z / exe，RAR、分卷、带密码的不行）。")
++            }
++            guard let program = ItchProgram.find(in: target, title: name) else {
++                set("下好了，但没认出启动文件。在 + 里进 Madeira Downloads 手动选 exe。", busy: false, paused: false)
++                endBackground(); return
++            }
++            let exe = target.appendingPathComponent(program)
++            Task { @MainActor in
++                do {
++                    let entry = try LibraryModel.inspect(exe)
++                    LibraryModel.shared.save(entry)
++                    status = "好了，已加进游戏库：\(entry.displayName)"
++                    LogStore.shared.log("[download] done entry=\(entry.relativePath)")
++                } catch { status = "下好了，入库失败：\(error.localizedDescription)" }
++                busy = false; paused = false
++            }
++            endBackground()
++        } catch {
++            set(error.localizedDescription, busy: false, paused: false)
++            endBackground()
++        }
++    }
++}
++
++struct MadeiraDownloadView: View {
++    @ObservedObject private var downloader = MadeiraDownloader.shared
++    @Environment(\.openURL) private var openURL
++    @State private var link = ""
++    @State private var name = ""
++    var body: some View {
++        Form {
++            Section {
++                TextField("下载直链（zip / 7z / exe）", text: $link)
++                    .textInputAutocapitalization(.never).autocorrectionDisabled()
++                TextField("游戏名（可不填）", text: $name)
++                if downloader.busy {
++                    ProgressView(value: downloader.progress)
++                    HStack {
++                        if downloader.paused {
++                            Button("继续") { downloader.resume() }
++                        } else {
++                            Button("暂停") { downloader.pause() }
++                        }
++                        Button("取消", role: .destructive) { downloader.cancel() }
++                    }
++                } else {
++                    Button("下载并加入游戏库") { downloader.start(link: link, name: name) }
++                        .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
++                }
++                if !downloader.status.isEmpty {
++                    Text(downloader.status).font(.footnote).foregroundStyle(.secondary)
++                }
++            } footer: {
++                Text("只支持直链。百度/夸克等网盘链接要手机号登录，这里下不了，先在网盘 App 下载再导入。RAR、分卷、带密码的压缩包解不了。")
++            }
++            Section("找游戏（打开网站，复制直链回来粘贴）") {
++                Button("二狗 ACG") { openURL(URL(string: "https://egacg.com")!) }
++                Button("VikACG") { openURL(URL(string: "https://www.vikacg.com")!) }
++                Button("真红论坛") { openURL(URL(string: "https://galgame.dev")!) }
++                Button("itch.io 免费游戏") { openURL(URL(string: "https://itch.io/games/free")!) }
++            }
++        }
++        .navigationTitle("下载游戏")
++    }
++}
++
+ private struct LibraryPlayStyle: ButtonStyle {
+     var pending: Bool
+     func makeBody(configuration: Configuration) -> some View {
