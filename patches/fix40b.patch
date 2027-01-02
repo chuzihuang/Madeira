@@ -1,0 +1,49 @@
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -3381,6 +3381,12 @@
+         guard FileManager.default.fileExists(atPath: f.path) else { return nil }
+         return (f, "online-\(key(e))")
+     }
++    /// fix40b: where the online cover will land, before it exists, so the
++    /// zoomable grid's cell already carries the key the arrival
++    /// notification is sent under.
++    static func sourceFile(_ e: LibraryEntry) -> (url: URL, key: String) {
++        (file(e), "online-\(key(e))")
++    }
+     /// fix39: kick a fetch for callers that cannot await (the zoomable
+     /// grid); fetch itself de-duplicates and honours the miss record.
+     static func ensureFetch(_ e: LibraryEntry) {
+--- a/app/Madeira/LibraryCoverCache.swift
++++ b/app/Madeira/LibraryCoverCache.swift
+@@ -464,7 +464,10 @@
+     /// fix40: a cover downloaded outside the cache (OnlineCover) landed
+     /// on disk under `key`; tell the grid through the usual batch so the
+     /// cell shows it at once instead of on the next rebuild.
+-    func coverArrived(key: String) { notify(key) }
++    func coverArrived(key: String) {
++        failed[key] = nil   // the pre-download load marked it failed
++        notify(key)
++    }
+ 
+     private func notify(_ key: String) {
+         landedKeys.insert(key)
+@@ -617,13 +620,12 @@
+             return Self(key: auto.key, file: auto.url, urls: [])
+         }
+         // fix39: the zoomable grid gets the same online cover as the
+-        // sidebar/list; a fetch is kicked off when none is cached yet
+-        // (it shows on the next grid rebuild once downloaded).
+-        if let online = OnlineCover.cachedFile(entry) {
+-            return Self(key: online.key, file: online.url, urls: [])
+-        }
+-        OnlineCover.ensureFetch(entry)
+-        return nil
++        // sidebar/list. fix40b: the source is returned even before the
++        // file lands, so the cell carries the key and the arrival
++        // notification refreshes it in place.
++        let online = OnlineCover.sourceFile(entry)
++        if OnlineCover.cachedFile(entry) == nil { OnlineCover.ensureFetch(entry) }
++        return Self(key: online.key, file: online.url, urls: [])
+     }
+ 
+     @MainActor private static var modificationTimes: [String: Double] = [:]
