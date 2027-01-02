@@ -1,0 +1,110 @@
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -3315,9 +3315,87 @@
+     }
+ }
+ 
++
++// fix36b: automatic online cover (Steam store search, then VNDB; both
++// keyless). Cached on disk; misses retry after 7 days. Manual cover,
++// Steam match and folder art keep priority in LibraryArtwork.
++enum OnlineCover {
++    private static let lock = NSLock()
++    private static var images: [String: UIImage] = [:]
++    private static var running: Set<String> = []
++    private static func key(_ e: LibraryEntry) -> String {
++        let raw = (e.displayName + "|" + e.title).lowercased()
++        var h: UInt64 = 1469598103934665603
++        for b in raw.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
++        return String(h, radix: 16)
++    }
++    private static func file(_ e: LibraryEntry) -> URL {
++        LibraryModel.documents.appendingPathComponent("madeira-art/online-\(key(e)).jpg")
++    }
++    static func cached(_ e: LibraryEntry) -> UIImage? {
++        let k = key(e); lock.lock(); let hit = images[k]; lock.unlock()
++        if let hit { return hit }
++        guard let img = UIImage(contentsOfFile: file(e).path) else { return nil }
++        lock.lock(); images[k] = img; lock.unlock(); return img
++    }
++    private static func norm(_ t: String) -> String { t.lowercased().filter { $0.isLetter || $0.isNumber } }
++    private static func json(_ req: URLRequest) async -> [String: Any]? {
++        guard let (d, r) = try? await URLSession.shared.data(for: req),
++              (r as? HTTPURLResponse)?.statusCode == 200 else { return nil }
++        return (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
++    }
++    private static func steamURL(_ name: String) async -> URL? {
++        var c = URLComponents(string: "https://store.steampowered.com/api/storesearch/")!
++        c.queryItems = [.init(name: "term", value: name), .init(name: "l", value: "schinese"), .init(name: "cc", value: "CN")]
++        guard let u = c.url, let j = await json(URLRequest(url: u)),
++              let items = j["items"] as? [[String: Any]] else { return nil }
++        let want = norm(name)
++        let pick = items.first { norm($0["name"] as? String ?? "") == want } ?? items.first
++        guard let id = pick?["id"] as? Int else { return nil }
++        return SteamCatalog.cover(id)
++    }
++    private static func vndbURL(_ name: String) async -> URL? {
++        var req = URLRequest(url: URL(string: "https://api.vndb.org/kana/vn")!)
++        req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        req.httpBody = try? JSONSerialization.data(withJSONObject: [
++            "filters": ["search", "=", name], "fields": "title, alttitle, image.url",
++            "sort": "searchrank", "results": 5])
++        guard let j = await json(req), let rows = j["results"] as? [[String: Any]] else { return nil }
++        let want = norm(name)
++        let pick = rows.first { norm($0["title"] as? String ?? "") == want || norm($0["alttitle"] as? String ?? "") == want } ?? rows.first
++        guard let img = pick?["image"] as? [String: Any], let u = img["url"] as? String else { return nil }
++        return URL(string: u)
++    }
++    static func fetch(_ e: LibraryEntry) async -> UIImage? {
++        if let hit = cached(e) { return hit }
++        let k = key(e)
++        let missKey = "onlineCoverMiss.\(k)"
++        if Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: missKey) < 7 * 86400 { return nil }
++        lock.lock(); let busy = running.contains(k); if !busy { running.insert(k) }; lock.unlock()
++        if busy { return nil }
++        defer { lock.lock(); running.remove(k); lock.unlock() }
++        for name in [e.displayName, e.title] where name.count >= 2 {
++            for url in [await steamURL(name), await vndbURL(name)] {
++                guard let url, let (d, r) = try? await URLSession.shared.data(from: url),
++                      (r as? HTTPURLResponse)?.statusCode == 200, d.count > 10_000,
++                      let img = UIImage(data: d) else { continue }
++                let f = file(e)
++                try? FileManager.default.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
++                try? d.write(to: f, options: .atomic)
++                lock.lock(); images[k] = img; lock.unlock()
++                LogStore.shared.log("[online-cover] \(e.title) -> \(url.host ?? "")")
++                return img
++            }
++        }
++        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: missKey)
++        return nil
++    }
++}
++
+ struct LibraryArtwork: View {
+     let entry: LibraryEntry
+     var backdrop = false
++    @State private var onlineImage: UIImage?
+     var body: some View {
+         GeometryReader { geometry in
+         ZStack {
+@@ -3347,11 +3425,19 @@
+             } else if let image = AutoCover.image(for: entry) {   // fix28: recognised from the game folder
+                 Image(uiImage: image).resizable().scaledToFill()
+                     .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
++            } else if let image = onlineImage ?? OnlineCover.cached(entry) {   // fix36b
++                Image(uiImage: image).resizable().scaledToFill()
++                    .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
+             }
+         }
+         .frame(width: geometry.size.width, height: geometry.size.height)
+         .clipped().accessibilityHidden(true)
+         }
++        .task(id: entry.id) {
++            guard entry.coverFile == nil, entry.steamID == nil, entry.steamAppID == nil,
++                  AutoCover.image(for: entry) == nil, onlineImage == nil else { return }
++            onlineImage = await OnlineCover.fetch(entry)
++        }
+     }
+ }
+ 

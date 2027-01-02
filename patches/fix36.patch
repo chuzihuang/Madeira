@@ -1,0 +1,82 @@
+diff --git a/app/Madeira/Library.swift b/app/Madeira/Library.swift
+index cf2ce99..8061c34 100644
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -4362,8 +4362,19 @@ struct LibraryView: View {
+         // names stay for VoiceOver.
+         TabView(selection: Binding(get: { tab }, set: { switchTab(to: $0) })) {
+             // The card layouts: the zoomable page or the original one (LibraryGridArm).
+-            Group { if LibraryGridArm.zoomable(setting: zoomableGrid, layout: layout) { zoomableLibrary } else { library } }
+-                .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
++            // fix36: Steam-style library page: a left game list beside the
++            // cover grid on wide screens (iPad), the grid alone when narrow.
++            GeometryReader { viewport in
++                HStack(spacing: 0) {
++                    if viewport.size.width >= 700 { steamSidebar.frame(width: 260) }
++                    Group { if LibraryGridArm.zoomable(setting: zoomableGrid, layout: layout) { zoomableLibrary } else { library } }
++                        .frame(maxWidth: .infinity, maxHeight: .infinity)
++                }
++            }
++            .background(LinearGradient(colors: [Color(red: 0.10, green: 0.16, blue: 0.23),
++                                                 Color(red: 0.09, green: 0.10, blue: 0.13)],
++                                        startPoint: .top, endPoint: .bottom).ignoresSafeArea())
++            .environment(\.colorScheme, .dark)
+                 .tabItem { Image(systemName: "square.grid.2x2.fill").accessibilityLabel("Library") }
+                 .tag(0)
+             settingsTab
+@@ -4616,6 +4627,42 @@ struct LibraryView: View {
+             }
+         }
+     }
++    /// fix36: the Steam-style left game list. The same games, search and
++    /// sort as the grid; a row opens the same Game details page as its card,
++    /// so play, rename and cover picking keep their existing paths.
++    private var steamSidebar: some View {
++        VStack(alignment: .leading, spacing: 0) {
++            HStack {
++                Text("Library").font(.headline.weight(.bold)).foregroundStyle(.white)
++                Spacer()
++                Text("\(entries.count)").font(.subheadline).foregroundStyle(.secondary)
++            }.padding(.horizontal, 14).padding(.vertical, 12)
++            Divider()
++            ScrollView {
++                LazyVStack(alignment: .leading, spacing: 2) {
++                    ForEach(entries) { entry in
++                        Button { selected = entry; focused = entry.id } label: {
++                            HStack(spacing: 10) {
++                                LibraryArtwork(entry: entry).frame(width: 28, height: 42)
++                                    .clipShape(RoundedRectangle(cornerRadius: 4))
++                                Text(entry.displayName).font(.subheadline).lineLimit(1)
++                                Spacer(minLength: 0)
++                            }.padding(.horizontal, 10).padding(.vertical, 5)
++                            .background(focused == entry.id ? Color.white.opacity(0.14) : Color.clear,
++                                        in: RoundedRectangle(cornerRadius: 6))
++                            .contentShape(Rectangle())
++                        }.buttonStyle(.plain).foregroundStyle(.white)
++                    }
++                    if entries.isEmpty {
++                        Text(search.isEmpty ? "No games yet" : "No games match your search.")
++                            .font(.subheadline).foregroundStyle(.secondary).padding(14)
++                    }
++                }.padding(8)
++            }
++        }
++        .background(Color(red: 0.07, green: 0.10, blue: 0.14).opacity(0.92))
++        .overlay(alignment: .trailing) { Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1) }
++    }
+     private var library: some View {
+         GeometryReader { viewport in
+         ScrollViewReader { reader in
+@@ -4623,6 +4670,12 @@ struct LibraryView: View {
+             VStack(alignment: .leading, spacing: 24) {
+                 if !storeTabs.isEmpty { LibraryStoreTabBar(tabs: storeTabs, selection: $storeTab) }
+                 desktopButton
++                // fix36: the collection header over the cover grid, as in Steam.
++                HStack(spacing: 8) {
++                    Text("GALGAME").font(.headline.weight(.bold)).foregroundStyle(.white)
++                    Text("(\(entries.count))").font(.subheadline).foregroundStyle(.secondary)
++                    Spacer()
++                }
+                 // The library's sections, as in the fork: Steam (installed and downloading
+                 // Steam games, then Not installed), then Other games, the games you added.
+                 // Steam games start through Madeira Dock (SteamGames.swift); an installed one
