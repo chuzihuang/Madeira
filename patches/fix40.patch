@@ -1,0 +1,172 @@
+--- a/app/Madeira/Library.swift
++++ b/app/Madeira/Library.swift
+@@ -3402,7 +3402,8 @@
+             let (d, r) = try await URLSession.shared.data(for: req)
+             let code = (r as? HTTPURLResponse)?.statusCode ?? 0
+             guard code == 200 else { return (nil, code == 429 || code >= 500) }
+-            return ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any], false)
++            guard let dict = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return (nil, true) }
++            return (dict, false)
+         } catch { return (nil, transient(error)) }
+     }
+     private static func steamURL(_ name: String) async -> Lookup {
+@@ -3437,26 +3438,33 @@
+         if Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey: missKey) < 7 * 86400 { return nil }
+         let busy = lock.withLock { let b = running.contains(k); if !b { running.insert(k) }; return b }
+         if busy { return nil }
+-        defer { lock.withLock { running.remove(k) } }
++        defer { _ = lock.withLock { running.remove(k) } }
+         var sawTransient = false
+         for name in [e.displayName, e.title] where name.count >= 2 {
+-            // fix39: sequential -- a Steam hit never queries VNDB.
+-            var lookups: [Lookup] = [await steamURL(name)]
+-            if case .url = lookups[0] {} else { lookups.append(await vndbURL(name)) }
+-            for lookup in lookups {
+-                switch lookup {
++            // fix40: sources in turn, lazily -- a Steam cover that lands
++            // never queries VNDB, but a Steam image that fails to download
++            // (429 / 5xx / not an image) falls through to VNDB and counts
++            // as transient, so it cannot lock the cover out for 7 days.
++            let sources: [() async -> Lookup] = [{ await steamURL(name) }, { await vndbURL(name) }]
++            for source in sources {
++                switch await source() {
+                 case .miss: continue
+                 case .transient: sawTransient = true; continue
+                 case .url(let url):
+                     do {
+                         let (d, r) = try await URLSession.shared.data(from: url)
+-                        guard (r as? HTTPURLResponse)?.statusCode == 200, d.count > 10_000,
+-                              let img = UIImage(data: d) else { continue }
++                        let code = (r as? HTTPURLResponse)?.statusCode ?? 0
++                        guard code == 200, d.count > 10_000, let img = UIImage(data: d) else {
++                            if code == 429 || code >= 500 || code == 200 { sawTransient = true }
++                            continue
++                        }
+                         let f = file(e)
+                         try? FileManager.default.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+                         try? d.write(to: f, options: .atomic)
+                         lock.withLock { images[k] = img }
+                         LogStore.shared.log("[online-cover] \(e.title) -> \(url.host ?? "")")
++                        // fix40: tell the zoomable grid now, not on rebuild.
++                        Task { @MainActor in LibraryCoverCache.shared.coverArrived(key: "online-\(k)") }
+                         return img
+                     } catch { if transient(error) { sawTransient = true } }
+                 }
+@@ -5186,6 +5194,9 @@
+     @Published var progress: Double = 0
+     @Published var busy = false
+     @Published var paused = false
++    /// fix40: true from tapping 暂停 until resumeData lands; 继续 stays
++    /// disabled meanwhile, so an instant resume cannot restart from 0.
++    @Published var pausing = false
+     private var task: URLSessionDownloadTask?
+     private var session: URLSession?
+     private var resumeData: Data?
+@@ -5293,8 +5304,9 @@
+     }
+ 
+     func pause() {
+-        guard busy, !paused, let task else { return }
++        guard busy, !paused, !pausing, let task else { return }
+         let gen = generation
++        pausing = true
+         set("暂停中…", paused: true)
+         task.cancel(byProducingResumeData: { [weak self] data in
+             guard let self, self.generation == gen else { return }
+@@ -5304,13 +5316,14 @@
+             self.resumeData = (data?.isEmpty == false) ? data : nil
+             self.persistResume()
+             self.releaseSession()
++            DispatchQueue.main.async { self.pausing = false }
+             self.set(self.resumeData != nil ? "已暂停，可以继续。" : "已暂停，这个链接不支持续传，继续会重新下载。", paused: true)
+         })
+         endBackground()
+     }
+ 
+     func resume() {
+-        guard busy, paused else { return }
++        guard busy, paused, !pausing else { return }
+         if resumeData != nil {
+             set("下载中…", paused: false)
+             begin(nil)
+@@ -5323,6 +5336,7 @@
+ 
+     func cancel() {
+         generation += 1
++        pausing = false
+         task?.cancel()
+         releaseSession()
+         if let archive { try? FileManager.default.removeItem(at: archive) }
+@@ -5387,14 +5401,19 @@
+         clearResume()
+         set("解压中…", progress: 1)
+         let name = gameName
++        let gen = generation
+         Task.detached(priority: .userInitiated) { [weak self] in
+-            self?.unpack(archive, name: name)
++            self?.unpack(archive, name: name, generation: gen)
+         }
+     }
+ 
+     /// Unpack into drive_c/Madeira Downloads/<name> and add the game.
+     /// Runs off the main thread; the library save hops back.
+-    private func unpack(_ archive: URL, name: String) {
++    private func unpack(_ archive: URL, name: String, generation gen: Int) {
++        // fix40: a cancel (and possibly a new download) during unpack
++        // bumps generation; this unpack must then touch no state at all.
++        func current() -> Bool { generation == gen }
++        guard current() else { return }
+         let fm = FileManager.default
+         do {
+             let size = (try? fm.attributesOfItem(atPath: archive.path)[.size] as? Int64) ?? 0
+@@ -5422,12 +5441,14 @@
+             } else {
+                 throw LibraryError.message("这个文件解不了（只支持 zip / 7z / exe，RAR、分卷、带密码的不行）。")
+             }
++            guard current() else { return }
+             guard let program = ItchProgram.find(in: target, title: name) else {
+                 set("下好了，但没认出启动文件。在 + 里进 Madeira Downloads 手动选 exe。", busy: false, paused: false)
+                 endBackground(); return
+             }
+             let exe = target.appendingPathComponent(program)
+-            Task { @MainActor in
++            Task { @MainActor [weak self] in
++                guard let self, self.generation == gen else { return }
+                 do {
+                     let entry = try LibraryModel.inspect(exe)
+                     LibraryModel.shared.save(entry)
+@@ -5436,8 +5457,9 @@
+                 } catch { status = "下好了，入库失败：\(error.localizedDescription)" }
+                 busy = false; paused = false
+             }
+-            endBackground()
++            if current() { endBackground() }
+         } catch {
++            guard current() else { return }
+             set(error.localizedDescription, busy: false, paused: false)
+             endBackground()
+         }
+@@ -5459,7 +5481,8 @@
+                     ProgressView(value: downloader.progress)
+                     HStack {
+                         if downloader.paused {
+-                            Button("继续") { downloader.resume() }
++                            Button(downloader.pausing ? "暂停中…" : "继续") { downloader.resume() }
++                                .disabled(downloader.pausing)
+                         } else {
+                             Button("暂停") { downloader.pause() }
+                         }
+--- a/app/Madeira/LibraryCoverCache.swift
++++ b/app/Madeira/LibraryCoverCache.swift
+@@ -461,6 +461,11 @@
+     private var landedKeys = Set<String>()
+     private var flushScheduled = false
+ 
++    /// fix40: a cover downloaded outside the cache (OnlineCover) landed
++    /// on disk under `key`; tell the grid through the usual batch so the
++    /// cell shows it at once instead of on the next rebuild.
++    func coverArrived(key: String) { notify(key) }
++
+     private func notify(_ key: String) {
+         landedKeys.insert(key)
+         guard !flushScheduled else { return }
